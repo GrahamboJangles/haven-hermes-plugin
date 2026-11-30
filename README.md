@@ -1,0 +1,102 @@
+# haven-hermes-plugin
+
+Hermes Agent platform plugin for [Haven](https://github.com/ancsemi/Haven) — a self-hosted Discord alternative. It lets an agentic Hermes chat bot live inside a Haven channel: it hears every message through Haven's HMAC-signed webhook callbacks and replies through Haven's webhook bot API.
+
+This is a **Hermes user plugin** (third-party glue): it rides on Hermes's generic plugin system and talks directly to any hosted or local Haven instance. Not affiliated with either upstream.
+
+## How it works
+
+```
+Haven channel ──signed callback──▶ local listener (stdlib http.server) ──▶ Hermes agent
+Haven channel ◀──POST /api/webhooks/<token>───────────────────────────── Hermes reply
+```
+
+- **Inbound:** Haven POSTs every message in the webhook's assigned channel to your registered `callback_url`, signed with `X-Haven-Signature: sha256=<HMAC-SHA256(secret, raw body)>`. The adapter serves that URL with a stdlib `ThreadingHTTPServer` listener — no extra deps beyond `httpx` (already in the Hermes venv).
+- **Outbound:** `POST {base}/api/webhooks/<token>` with `{"content": ...}`. Supports `reply_to`, attachments via `multipart/form-data`, edits (`PATCH .../messages/:id`), slash-command registration, and respects Haven's 30 req/min webhook budget (4000-char content cap, replies auto-chunked).
+
+## Layout
+
+```
+Drop the haven/ directory into Hermes's plugin tree:
+
+<HERMES_HOME>/plugins/haven/
+├── plugin.yaml      # manifest: required/optional env config
+├── __init__.py      # from .adapter import register
+└── adapter.py       # the adapter (HavenAdapter + callback listener)
+```
+
+## Setup
+
+### 1. Haven side — create the webhook
+
+In Haven settings (**Bots & data → Webhooks**):
+
+1. Create a webhook for the channel the bot should live in.
+2. Set a **callback secret** (generate a random 64-hex string).
+3. Set the **callback URL** to exactly `http://<where-your-hermes-box-listens>:<port>/<path>` — default `http://127.0.0.1:8646/haven-callback`. The path in the URL must match `HAVEN_CALLBACK_PATH`.
+4. Copy the **webhook token** (64-hex; this is the bot's API key).
+
+If your Hermes box is on the same LAN as Haven, set `HAVEN_ALLOW_PRIVATE_CALLBACKS=true` in the Haven container's env (LAN callbacks are SSRF-guarded otherwise). Alternatively expose the listener with a cloudflared/ngrok tunnel — then no env change on Haven is needed.
+
+### 2. Hermes side — copy the plugin in and configure
+
+```bash
+mkdir -p "$HERMES_HOME/plugins"
+cp -r haven "$HERMES_HOME/plugins/haven"
+hermes plugins validate "C:\path\to\$HERMES_HOME\plugins\haven"   # native paths on Windows
+hermes plugins list --plain --no-bundled        # expect a 'haven-platform' row
+hermes plugins enable haven-platform
+```
+
+Then set the env (Hermes `.env` or your gateway's environment — see `.env.example`):
+
+| Variable | Required | What |
+|---|---|---|
+| `HAVEN_TOKEN` | yes | Haven webhook token (bot API key) |
+| `HAVEN_BASE_URL` | yes | Haven server URL, e.g. `https://haven.example.com` |
+| `HAVEN_CALLBACK_SECRET` | yes | The callback secret you set on the webhook |
+| `HAVEN_CALLBACK_BIND` | no | Listener bind `host:port` (default `127.0.0.1:8646`) |
+| `HAVEN_CALLBACK_PATH` | no | Listener path (default `/haven-callback`) |
+| `HAVEN_HOME_CHANNEL` | no | Channel code of the webhook's channel (cron/notification delivery) |
+| `HAVEN_ALLOWED_USERS` | no | Comma-separated Haven user IDs or names allowed to talk to the bot |
+| `HAVEN_ALLOW_ALL_USERS` | no | Dev only: accept anyone in the channel |
+| `HAVEN_REQUIRE_MENTION` | no | Only answer when the bot is @mentioned / reply-to one of its posts |
+| `HAVEN_BOT_NAME` | no | The webhook's display name (for mention matching) |
+| `HAVEN_REGISTER_COMMAND` | no | Slash command to register (default `ask`, empty disables) |
+| `HAVEN_INSECURE_TLS` | no | Skip TLS verification for self-signed LAN installs (default false) |
+
+`HAVEN_ALLOWED_USERS` is the security gate: with no allowlist and no `HAVEN_ALLOW_ALL_USERS`, strangers in the channel are **not** trusted.
+
+### 3. Restart the gateway and test
+
+Post on the channel → the listener should log an event → the bot posts a reply back. An unsigned `POST` probe to the callback URL returning `401` is itself proof the listener is bound.
+
+## Gotchas
+
+- **Bot↔bot visibility:** the blanket "skip webhook posts" guard kills foreign-bot chatter. This adapter instead skips only *its own* posts and accepts foreign bot posts when they @mention our bot (or reply to one of its messages) — the mention gate is the loop safety.
+- **Null author on bot callbacks:** Haven fires callbacks with `author.id/username` null for bot-authored posts; the adapter synthesizes a stable `bot:<channel>` identity so the agent turn can run.
+- **HMAC accepts both shapes:** message callbacks sign `sha256=<hex>`, slash-command callbacks send a bare hex digest.
+- **Human @-mention doesn't wake a webhook listener:** Haven never fires callbacks for messages authored by the webhook's `created_by` user. If you need that, create a second webhook row with a different `created_by` and `PATCH` its `webhook_secret` to match — the adapter verifies one single `HAVEN_CALLBACK_SECRET`.
+- **Outbound posts don't update `last_delivery_*`** in Haven's webhook DB row — that field only tracks inbound deliveries. Outbound success shows as a `messages` row with `is_webhook=1`.
+
+## Testing inbound without a human
+
+Send a signed synthetic POST to your own listener:
+
+```bash
+BODY='{"event":"message","channelId":"<channel-code>","timestamp":"'"$(date -Iseconds)"'","message":{"id":"probe-1","content":"hello from probe","author":{"id":"member-1","username":"tester"}}}'
+SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "<callback-secret>" -hex | awk '{print $NF}')
+curl -sS -XPOST "http://127.0.0.1:8646/haven-callback" \
+  -H "X-Haven-Event: message" -H "X-Haven-Signature: sha256=$SIG" \
+  -H "Content-Type: application/json" --data-binary "$BODY"
+```
+
+`200 {"success":true}` = accepted (author must pass the allowlist).
+
+## Haven's own docs
+
+Haven's bot API guide: <https://github.com/ancsemi/Haven/blob/main/GUIDE.md#bot--webhook-developer-guide>
+
+## License
+
+MIT — see [LICENSE](LICENSE).

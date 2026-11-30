@@ -1,0 +1,66 @@
+name: haven-platform
+label: Haven
+kind: platform
+version: 0.1.0
+description: >
+  Haven gateway adapter for Hermes Agent. Connects to a self-hosted Haven
+  server (github.com/ancsemi/Haven, a Discord alternative) using its built-in
+  bot API: outbound messages via POST /api/webhooks/<token> (REST, httpx),
+  inbound chat via Haven's HMAC-signed callback to a local listener the
+  adapter runs. Works against any hosted or local Haven instance.
+author: Hermes Agent
+requires_env:
+  - name: HAVEN_TOKEN
+    description: "Haven webhook token (64-char hex; copy from Settings > Bots & data > Webhooks — it is the bot's API key)"
+    prompt: "Haven webhook token"
+    url: "https://github.com/ancsemi/Haven/blob/main/GUIDE.md#bot--webhook-developer-guide"
+    password: true
+  - name: HAVEN_BASE_URL
+    description: "Haven server base URL, e.g. https://haven.example.com or https://192.168.1.5:3000"
+    prompt: "Haven server URL"
+    password: false
+  - name: HAVEN_CALLBACK_SECRET
+    description: "The callback secret you set on the Haven webhook; Haven signs every inbound callback with it (X-Haven-Signature)"
+    prompt: "Callback secret"
+    password: true
+optional_env:
+  - name: HAVEN_CALLBACK_BIND
+    description: "Where the local callback listener binds (default 127.0.0.1:8646). Haven POSTs to the public URL you registered; expose this port to it with a tunnel or LAN address."
+    prompt: "Callback listener bind (host:port)"
+    password: false
+  - name: HAVEN_CALLBACK_PATH
+    description: "Path the callback listener serves (default /haven-callback); the registered callback URL is https://<public>/<this path>"
+    prompt: "Callback path"
+    password: false
+  - name: HAVEN_HOME_CHANNEL
+    description: "Channel code of the webhook's assigned channel (the one the bot posts into); used for cron/notification delivery"
+    prompt: "Home channel code"
+    password: false
+  - name: HAVEN_HOME_CHANNEL_NAME
+    description: "Display name for the Haven home channel"
+    prompt: "Home channel display name"
+    password: false
+  - name: HAVEN_ALLOWED_USERS
+    description: "Comma-separated Haven user IDs (or display names) allowed to talk to the bot"
+    prompt: "Allowed user IDs (comma-separated)"
+    password: false
+  - name: HAVEN_ALLOW_ALL_USERS
+    description: "Allow any Haven member in the channel to trigger the bot (dev only)"
+    prompt: "Allow all users? (true/false)"
+    password: false
+  - name: HAVEN_REQUIRE_MENTION
+    description: "Only answer messages that @mention the bot or reply to one of its posts (default false)"
+    prompt: "Require @mention? (true/false)"
+    password: false
+  - name: HAVEN_BOT_NAME
+    description: "The webhook's display name on Haven (used for @mention matching when HAVEN_REQUIRE_MENTION is on)"
+    prompt: "Bot display name"
+    password: false
+  - name: HAVEN_REGISTER_COMMAND
+    description: "Slash command to register on Haven for discoverability (default 'ask'; empty disables)"
+    prompt: "Slash command name"
+    password: false
+  - name: HAVEN_INSECURE_TLS
+    description: "Skip TLS verification for HAVEN_BASE_URL (needed when the Haven server uses its self-signed cert, e.g. a LAN https://192.168.x.x:3000 install). Default false."
+    prompt: "Skip TLS verification? (true/false)"
+    password: false

@@ -1,0 +1,645 @@
+"""Haven platform adapter for Hermes Agent — Discord-style webhook bot API.
+
+Haven (github.com/ancsemi/Haven) is a self-hosted Discord alternative. Its
+built-in bot API is webhook based:
+
+* Outbound — POST ``{base}/api/webhooks/<token>`` with a Discord-like JSON body
+  (``content`` ≤ 4000 chars, ``reply_to``, ``ephemeral``/``recipient_id``),
+  ``multipart/form-data`` (``payload_json`` + ``files[i]``) for attachments,
+  PATCH/DELETE ``…/messages/<id>`` for edits/deletes, and POST/GET/DELETE
+  ``…/commands`` for slash-command registration. Rate limited to 30 req/min.
+* Inbound — Haven POSTs every message in the webhook's assigned channel to the
+  webhook's ``callback_url``, signed: ``X-Haven-Signature: sha256=<HMAC>`` with
+  the callback secret, ``X-Haven-Event: message|command|interaction``. The
+  adapter serves that URL with a local HTTP listener (stdlib, no extra deps);
+  expose it to a hosted Haven server via a tunnel (cloudflared/ngrok) or a LAN
+  address (with ``HAVEN_ALLOW_PRIVATE_CALLBACKS=true`` on the Haven side).
+
+config.yaml ``gateway.platforms.haven.extra`` keys: token, base_url, callback_secret,
+callback_bind (host:port), callback_path, home_channel, allowed_users, require_mention,
+bot_name, register_command. Env vars override config.yaml: HAVEN_TOKEN, HAVEN_BASE_URL,
+HAVEN_CALLBACK_SECRET, HAVEN_CALLBACK_BIND, HAVEN_CALLBACK_PATH, HAVEN_HOME_CHANNEL,
+HAVEN_ALLOWED_USERS, HAVEN_ALLOW_ALL_USERS, HAVEN_REQUIRE_MENTION, HAVEN_BOT_NAME,
+HAVEN_REGISTER_COMMAND.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import json
+import logging
+import threading
+import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Optional
+from urllib.parse import urlsplit
+
+from gateway.config import Platform
+
+from gateway.platforms._shared import (
+    get_scoped_secret as _get_scoped_secret,
+    seed_extra_from_env as _seed_extra_from_env,
+    send_error,
+)
+from gateway.platforms.base import (
+    BasePlatformAdapter,
+    SendResult,
+    cache_document_from_bytes,
+    cache_image_from_bytes_async,
+)
+from gateway.platforms.event import MessageEvent, MessageType
+from gateway.platforms.helpers import MessageDeduplicator, cancel_task, hash_for_log
+
+try:
+    import httpx
+except ImportError:  # gated by check_haven_requirements(); keep importable for discovery
+    httpx = None
+
+logger = logging.getLogger(__name__)
+
+MAX_MESSAGE_LENGTH = 4000  # Haven webhook content cap
+DEFAULT_BIND = "127.0.0.1:8646"
+DEFAULT_PATH = "/haven-callback"
+_TRUTHY = {"1", "true", "yes", "on"}
+
+_ENV_SPEC = (
+    ("HAVEN_TOKEN", "token", None),
+    ("HAVEN_BASE_URL", "base_url", None),
+    ("HAVEN_CALLBACK_SECRET", "callback_secret", None),
+    ("HAVEN_CALLBACK_BIND", "callback_bind", None),
+    ("HAVEN_CALLBACK_PATH", "callback_path", None),
+    ("HAVEN_BOT_NAME", "bot_name", None),
+    ("HAVEN_REGISTER_COMMAND", "register_command", None),
+)
+
+
+def _env_or_extra(extra: dict, env: str, key: str, default: Any = "") -> Any:
+    """Env var overrides config.yaml ``extra``."""
+    return _get_scoped_secret(env) or extra.get(key, default)
+
+
+def _truthy_extra(extra: dict, env: str, key: str, default: bool) -> bool:
+    raw = _get_scoped_secret(env)
+    if raw:
+        return str(raw).lower() in _TRUTHY
+    return bool(extra.get(key, default))
+
+
+def check_haven_requirements() -> bool:
+    """PASSIVE probe: is httpx importable? Must never install."""
+    import importlib.util
+
+    return bool(importlib.util.find_spec("httpx"))
+
+
+def _env_enablement() -> dict | None:
+    """Seed ``PlatformConfig.extra`` from the profile env before the adapter is built."""
+    token = str(_get_scoped_secret("HAVEN_TOKEN", "") or "").strip()
+    if not token:
+        return None
+    return _seed_extra_from_env(_ENV_SPEC, home_env="HAVEN_HOME_CHANNEL")
+
+
+def _is_connected(config: Any) -> bool:
+    extra = (getattr(config, "extra", {}) or {})
+    return bool(extra.get("token") and extra.get("base_url") and extra.get("callback_secret"))
+
+
+class HavenCallbackServer:
+    """Stdlib ThreadingHTTPServer serving the Haven webhook callback endpoint.
+
+    Runs in its own thread; verifies the HMAC signature, then schedules the
+    adapter's async event handling back on the gateway's event loop.
+    """
+
+    def __init__(self, adapter: "HavenAdapter", bind: str, path: str):
+        self.adapter = adapter
+        self.path = path if path.startswith("/") else f"/{path}"
+        host, _, port = bind.partition(":")
+        self.httpd = ThreadingHTTPServer((host or "127.0.0.1", int(port or 8646)), self._make_handler())
+
+    def _make_handler(self):
+        adapter, path = self.adapter, self.path
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args, **kwargs):  # quiet; the adapter logs events itself
+                return
+
+            def do_POST(self):
+                if urlsplit(self.path).path != path:
+                    return self._reply(404, {"error": "unknown path"})
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0 or length > 1_000_000:
+                    return self._reply(400, {"error": "bad body"})
+                body = self.rfile.read(length)
+                if not adapter._verify_signature(body, self.headers.get("X-Haven-Signature", "")):
+                    logger.warning("Haven: rejected callback with an invalid signature")
+                    return self._reply(401, {"error": "bad signature"})
+                try:
+                    payload = json.loads(body.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    return self._reply(400, {"error": "bad JSON"})
+                if not adapter._schedule(payload):
+                    return self._reply(503, {"error": "adapter not running"})
+                return self._reply(200, {"success": True})
+
+            def _reply(self, code: int, obj: dict):
+                data = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        return _Handler
+
+    def start(self) -> None:
+        self.thread = threading.Thread(target=self.httpd.serve_forever, name="haven-callback", daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        with contextlib.suppress(Exception):
+            self.httpd.shutdown()
+            self.httpd.server_close()
+
+
+class HavenAdapter(BasePlatformAdapter):
+    """Async Haven adapter: local callback listener for inbound, webhook REST for outbound."""
+
+    def __init__(self, config, **kwargs):
+        super().__init__(config=config, platform=Platform("haven"))
+        extra = getattr(config, "extra", {}) or {}
+        self.token = str(_env_or_extra(extra, "HAVEN_TOKEN", "token") or "").strip()
+        self.base_url = str(_env_or_extra(extra, "HAVEN_BASE_URL", "base_url") or "").rstrip("/")
+        self.callback_secret = str(_env_or_extra(extra, "HAVEN_CALLBACK_SECRET", "callback_secret") or "").strip()
+        self.callback_bind = str(_env_or_extra(extra, "HAVEN_CALLBACK_BIND", "callback_bind") or DEFAULT_BIND)
+        self.callback_path = str(_env_or_extra(extra, "HAVEN_CALLBACK_PATH", "callback_path") or DEFAULT_PATH)
+        self.bot_name = str(_env_or_extra(extra, "HAVEN_BOT_NAME", "bot_name") or "").strip()
+        self.register_command = str(_env_or_extra(extra, "HAVEN_REGISTER_COMMAND", "register_command") or "ask").strip()
+        self.home_channel = str(_env_or_extra(extra, "HAVEN_HOME_CHANNEL", "home_channel") or "").strip()
+        self.allowed_users: list = list(extra.get("allowed_users") or [])
+        self._allowed_users: set = {str(u).strip().lower() for u in self.allowed_users if str(u).strip()}
+        self.allow_all_users = _truthy_extra(extra, "HAVEN_ALLOW_ALL_USERS", "allow_all_users", False)
+        self.require_mention = _truthy_extra(extra, "HAVEN_REQUIRE_MENTION", "require_mention", False)
+        # Self-hosted Haven servers ship a self-signed cert (see Haven's own GUIDE.md), so the
+        # TLS probe fails by default on LAN installs. Opt in explicitly; never default-on.
+        self.insecure_tls = _truthy_extra(extra, "HAVEN_INSECURE_TLS", "insecure_tls", False)
+        self.max_message_length = int(extra.get("max_message_length") or MAX_MESSAGE_LENGTH)
+        self._client: Optional[Any] = None
+        self._server: Optional[HavenCallbackServer] = None
+        self._dedup = MessageDeduplicator()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._sent_ids: deque = deque(maxlen=500)  # message ids we posted (reply-to mention gate)
+        self._channel_names: dict[str, str] = {}
+
+    @property
+    def name(self) -> str:
+        return "Haven"
+
+    def _fail(self, code: str, message: str, *, retryable: bool) -> bool:
+        self._set_fatal_error(code, message, retryable=retryable)
+        return False
+
+    # ── connection ────────────────────────────────────────────────────────────
+
+    async def connect(self, *, is_reconnect: bool = False) -> bool:
+        if not self.token or not self.base_url:
+            logger.error("Haven: HAVEN_TOKEN and HAVEN_BASE_URL must be set")
+            return self._fail("config_missing", "HAVEN_TOKEN and HAVEN_BASE_URL must be set", retryable=False)
+        if not self.callback_secret:
+            return self._fail("config_missing", "HAVEN_CALLBACK_SECRET must be set (Haven signs every inbound callback)", retryable=False)
+        if not check_haven_requirements():
+            return self._fail("deps_missing", "Haven adapter needs httpx", retryable=False)
+        fingerprint = f"{hash_for_log(self.base_url)}:{hash_for_log(self.token)}"
+        if not self._acquire_platform_lock("haven", fingerprint, "Haven webhook token"):
+            return False
+        self._client = httpx.AsyncClient(timeout=30.0, verify=not self.insecure_tls)
+        try:
+            probe = await self._request("GET", "/api/version", tries=2)
+        except Exception as e:
+            return self._fail("connect_failed", f"Haven server unreachable: {e}", retryable=True)
+        self._loop = asyncio.get_running_loop()
+        try:
+            self._server = HavenCallbackServer(self, self.callback_bind, self.callback_path)
+            self._server.start()
+        except OSError as e:
+            return self._fail("listener_failed", f"Haven callback listener could not bind {self.callback_bind}: {e}", retryable=False)
+        if self.register_command:
+            await self._register_command()
+        self._mark_connected()
+        logger.info("Haven: connected to %s; callback listener on %s%s", self.base_url, self.callback_bind, self.callback_path)
+        return True
+
+    async def disconnect(self) -> None:
+        self._mark_disconnected()
+        with contextlib.suppress(Exception):
+            self._release_platform_lock()
+        if self._server is not None:
+            self._server.stop()
+            self._server = None
+        if self._client is not None:
+            with contextlib.suppress(Exception):
+                await self._client.aclose()
+            self._client = None
+
+    async def _register_command(self) -> None:
+        body = {"command": self.register_command, "description": "Ask the Hermes agent a question"}
+        try:
+            await self._request("POST", f"/api/webhooks/{self.token}/commands", body=body)
+        except Exception as e:
+            logger.info("Haven: slash command registration skipped (%s)", str(e)[:120])
+
+    # ── REST ──────────────────────────────────────────────────────────────────
+
+    async def _request(self, method: str, path: str, body: Optional[dict] = None, *,
+                       tries: int = 1, multipart: Optional[dict] = None) -> dict:
+        if self._client is None:
+            raise RuntimeError("Haven HTTP client is not initialised")
+        url = f"{self.base_url}{path}"
+        for attempt in range(tries + 1):
+            kwargs: dict[str, Any] = {}
+            if multipart is not None:
+                kwargs["files"] = multipart
+            elif body is not None:
+                kwargs["json"] = body
+            response = await self._client.request(method, url, **kwargs)
+            if response.status_code == 429:  # Haven: 30 webhook requests per minute
+                if attempt < tries:
+                    await asyncio.sleep(2.5)
+                    continue
+                raise RuntimeError("rate limited (30 requests/minute per IP)")
+            if response.status_code >= 400:
+                snippet = response.text[:200].replace("\n", " ")
+                raise RuntimeError(f"HTTP {response.status_code}: {snippet}")
+            if not response.content:
+                return {}
+            try:
+                data = json.loads(response.text)
+            except ValueError:
+                return {"_raw": response.text}
+            return data if isinstance(data, dict) else {"_list": data}
+        raise RuntimeError("request exhausted retries")
+
+    # ── inbound (Haven → callback listener → adapter) ──────────────────────
+
+    def _verify_signature(self, body: bytes, header: str) -> bool:
+        if not self.callback_secret or not header:
+            return False
+        digest = hmac.new(self.callback_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        # Haven emits `sha256=<hex>` for message callbacks (src/socketHandlers/index.js
+        # message path) but a bare hex digest for slash-command callbacks, so accept both.
+        header = header.strip()
+        return any(hmac.compare_digest(cand, header) for cand in (f"sha256={digest}", digest))
+
+    def _schedule(self, payload: dict) -> bool:
+        """Hand the event to the gateway loop; the HTTP thread answers Haven 2xx right away."""
+        if self._loop is None or self._loop.is_closed():
+            return False
+        asyncio.run_coroutine_threadsafe(self._dispatch(payload), self._loop)
+        return True
+
+    async def _dispatch(self, payload: dict) -> None:
+        try:
+            event = str(payload.get("event") or "")
+            if event == "message":
+                await self._handle_message_event(payload)
+            elif event == "command":
+                await self._handle_command_event(payload)
+            elif event == "interaction":
+                await self._handle_interaction(payload)
+        except Exception:
+            logger.debug("Haven: inbound event processing failed", exc_info=True)
+
+    def _sender_allowed(self, user_id: str, channel_id: str, username: str = "") -> bool:
+        """Allowlist gate: handle_message() does not check senders, so the adapter must.
+
+        The runner's registered check is authoritative; the adapter's own list is a fallback.
+        With neither present, an unauthenticated stranger is not trusted.
+        """
+        if self._allowed_users and (user_id.lower() not in self._allowed_users
+                                    and (username or "").lower() not in self._allowed_users):
+            return False
+        authorized = self._is_sender_authorized(user_id, "channel", channel_id, is_bot=False)
+        if authorized is False:
+            return False
+        if authorized is None and not (self._allowed_users or self.allow_all_users):
+            return False
+        return True
+
+    def _mentions_or_replies_to_bot(self, content: str, reply_to: Optional[str]) -> bool:
+        if self.bot_name and f"@{self.bot_name.lower()}" in content.lower():
+            return True
+        return reply_to is not None and str(reply_to) in set(self._sent_ids)
+
+    async def _handle_message_event(self, payload: dict) -> None:
+        message = payload.get("message") or {}
+        channel_id = str(payload.get("channelId") or "")
+        message_id = str(message.get("id") or "")
+        if not channel_id or not message_id:
+            return
+        if self._dedup.is_duplicate(f"m:{channel_id}:{message_id}"):
+            return
+        author = message.get("author") or {}
+        user_id = str(author.get("id") or "")
+        username = str(author.get("username") or "") or user_id
+        content = str(message.get("content") or "")
+        is_bot_post = bool(message.get("is_webhook"))
+        if is_bot_post:
+            bot_author = str(message.get("webhook_username") or "").strip() or username
+            if bot_author.lower() == self.bot_name.lower():
+                return  # our own post: never re-enter
+            if not self._mentions_or_replies_to_bot(content, str(message.get("reply_to") or "") or None):
+                return  # foreign bot chatter that does not engage us
+
+        channel_code = channel_id or self.home_channel
+        if is_bot_post and not user_id:
+            # Haven fires callbacks with author.id/username null for bot-authored
+            # posts; without any identity the base drops the event silently (debug
+            # level). Give the post a stable synthetic identity per channel so the
+            # agent turn can run and reply.
+            user_id = f"bot:{channel_code}"
+            username = str(message.get("webhook_username") or "") or username or "Haven bot"
+        if not is_bot_post and not self._sender_allowed(user_id, channel_code, username):
+            logger.debug("Haven: ignoring message from unauthorized user %s", hash_for_log(user_id))
+            return
+        if self.require_mention and not self._mentions_or_replies_to_bot(content, str(message.get("reply_to") or "") or None):
+            return
+
+        source = self.build_source(
+            chat_id=channel_code,
+            chat_name=self._channel_names.get(channel_code) or channel_code,
+            chat_type="channel",
+            user_id=user_id,
+            user_name=username,
+            message_id=message_id,
+        )
+        text = content or str(message.get("content") or "")
+        media_urls, media_types = ([], [])
+        for attachment in message.get("attachments") or []:  # not in the documented payload; be lenient
+            path = self._attachment_to_cache(attachment)
+            if path:
+                media_urls.append(path)
+                media_types.append("document")
+        message_event = MessageEvent(
+            text=text,
+            message_type=MessageType.COMMAND if text.startswith("/") else MessageType.TEXT,
+            user_id=user_id,
+            user_name=username,
+            source=source,
+            raw_message=message,
+            message_id=message_id,
+            media_urls=media_urls,
+            media_types=media_types,
+            reply_to_message_id=str(message.get("reply_to") or "") or None,
+        )
+        logger.info("Haven: %d chars from %s in %s", len(text), hash_for_log(user_id), hash_for_log(channel_code))
+        await self.handle_message(message_event)
+
+    async def _handle_command_event(self, payload: dict) -> None:
+        # Slash commands registered with Haven arrive signed, with the base command
+        # and the remaining text (Haven does not post slash text messages to callbacks).
+        command = str(payload.get("command") or "")
+        args = str(payload.get("args") or "").strip()
+        if not command:
+            return
+        author = payload.get("user") or payload.get("message", {}).get("author") or {}
+        user_id = str(author.get("id") or "")
+        username = str(author.get("username") or "") or user_id
+        channel_id = str(payload.get("channelId") or "") or self.home_channel
+        # Haven retries a failed callback once within seconds; collapse that window,
+        # but keep a legit re-run of the same command minutes later.
+        if self._dedup.is_duplicate(f"c:{channel_id}:{command}:{args}:{int(time.time() // 10)}"):
+            return
+        if not self._sender_allowed(user_id, channel_id, username):
+            logger.debug("Haven: ignoring command from unauthorized user %s", hash_for_log(user_id))
+            return
+        text = f"/{command}" + (f" {args}" if args else "")
+        source = self.build_source(
+            chat_id=channel_id,
+            chat_name=self._channel_names.get(channel_id) or channel_id,
+            chat_type="channel",
+            user_id=user_id,
+            user_name=username,
+        )
+        message_event = MessageEvent(
+            text=text,
+            message_type=MessageType.COMMAND,
+            user_id=user_id,
+            user_name=username,
+            source=source,
+            raw_message=payload,
+        )
+        logger.info("Haven: command /%s from %s", command, hash_for_log(user_id))
+        await self.handle_message(message_event)
+
+    async def _handle_interaction(self, payload: dict) -> None:
+        """Button/dropdown clicks on our own messages. Clarify convention ``cl:<id>``."""
+        interaction = payload.get("interaction") or {}
+        custom_id = str(interaction.get("custom_id") or "")
+        if interaction.get("id") and self._dedup.is_duplicate(f"i:{interaction['id']}"):
+            return
+        if not custom_id.startswith("cl:"):
+            logger.debug("Haven: ignoring interaction %s", hash_for_log(custom_id))
+            return
+        clarify_id = custom_id.split(":", 1)[1]
+        values = interaction.get("values")
+        fields = interaction.get("fields")
+        try:
+            from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
+            pending = get_pending(clarify_id)
+            labels = [str(c) for c in (getattr(pending, "choices", None) or [])] if pending else []
+            if values:  # dropdown pick
+                picks = [str(v) for v in values]
+                if picks == ["__other__"]:
+                    mark_awaiting_text(clarify_id)
+                    return
+                resolved = [labels[int(p)] if p.isdigit() and 0 <= int(p) < len(labels) else p for p in picks]
+                resolve_gateway_clarify(clarify_id, ", ".join(resolved))
+            elif fields:  # modal_submit fallback form (no text boxes in normal messages)
+                answers = [str(f.get("value") or "") for f in fields if isinstance(f, dict)]
+                resolve_gateway_clarify(clarify_id, "\n".join(a for a in answers if a))
+        except Exception:
+            logger.debug("Haven: clarify interaction resolution failed", exc_info=True)
+
+    def _attachment_to_cache(self, attachment: Any) -> Optional[str]:
+        url = str((attachment or {}).get("url") or "")
+        if not url:
+            return None
+        try:
+            import urllib.request
+
+            with urllib.request.urlopen(url, timeout=15) as response:  # Haven media proxy (http/https)
+                data = response.read()
+            filename = str((attachment or {}).get("filename") or "attachment")
+            return cache_document_from_bytes(data, filename)
+        except Exception:
+            logger.debug("Haven: attachment caching failed", exc_info=True)
+            return None
+
+    # ── outbound ──────────────────────────────────────────────────────────────
+
+    async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
+                   metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        if not content:
+            return SendResult(success=False, error="empty message")
+        last_id = None
+        for index, chunk in enumerate(self._split_message(content, chat_id)):
+            body: dict[str, Any] = {"content": chunk}
+            if reply_to and index == 0:
+                body["reply_to"] = str(reply_to)
+            try:
+                result = await self._request("POST", f"/api/webhooks/{self.token}", body=body, tries=2)
+            except Exception as e:
+                return SendResult(success=False, error=str(e))
+            last_id = str(result.get("message_id") or last_id or "") or None
+            if last_id:
+                self._sent_ids.append(last_id)
+            await asyncio.sleep(2.1)  # stay inside Haven's 30 req/min webhook budget
+        return SendResult(success=True, message_id=last_id)
+
+    async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
+        return None  # Haven's webhook API has no typing indicator
+
+    async def send_clarify(self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
+                           session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        if not choices or len(choices) > 24:
+            return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
+        multi = False
+        try:
+            from tools.clarify_gateway import get_pending
+            multi = bool(getattr(get_pending(clarify_id), "multi_select", False))
+        except Exception:
+            multi = False
+        options = [{"label": str(choice), "value": str(index)} for index, choice in enumerate(choices)]
+        options.append({"label": "Other", "value": "__other__"})
+        dropdown: dict[str, Any] = {
+            "type": 3, "custom_id": f"cl:{clarify_id}",
+            "placeholder": question[:150], "options": options,
+            "min_values": 1, "max_values": len(options),
+        }
+        if not multi:
+            dropdown["max_values"] = 1
+        body = {"content": question, "components": [{"type": 1, "components": [dropdown]}]}
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}", body=body)
+        except Exception as e:
+            logger.info("Haven: clarify components refused (%s); falling back to text", str(e)[:120])
+            return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
+        return SendResult(success=True, message_id=str(result.get("message_id") or "") or None)
+
+    async def _send_attachment(self, chat_id: str, path: str, caption: str = "") -> SendResult:
+        from pathlib import Path
+
+        file_path = Path(path)
+        if not file_path.exists():
+            return SendResult(success=False, error=f"attachment not found: {file_path.name}")
+        payload = {"content": caption} if caption else {}
+        multipart = {
+            "payload_json": (None, json.dumps(payload), "application/json"),
+            "files[0]": (file_path.name, file_path.read_bytes(), "application/octet-stream"),
+        }
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}", body=None, multipart=multipart)
+        except Exception as e:
+            return SendResult(success=False, error=f"Haven attachment send failed: {e}")
+        return SendResult(success=True, message_id=str(result.get("message_id") or "") or None)
+
+    async def send_image_file(self, chat_id: str, path: str, caption: str = "") -> SendResult:
+        return await self._send_attachment(chat_id, path, caption)
+
+    async def send_document(self, chat_id: str, path: str, caption: str = "") -> SendResult:
+        return await self._send_attachment(chat_id, path, caption)
+
+    async def edit_message(self, chat_id: str, message_id: str, content: str,
+                           metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        try:
+            await self._request("PATCH", f"/api/webhooks/{self.token}/messages/{message_id}",
+                                body={"content": content})
+        except Exception as e:
+            return SendResult(success=False, error=str(e))
+        return SendResult(success=True, message_id=str(message_id))
+
+    def _split_message(self, content: str, chat_id: str) -> list[str]:
+        limit = min(self.max_message_length, self.max_message_length_for_chat(chat_id))
+        paragraphs = [p for p in content.split("\n") if p.strip()]
+        chunks: list[str] = []
+        current = ""
+        for paragraph in paragraphs:
+            if len(paragraph) > limit:
+                if current:
+                    chunks.append(current)
+                    current = ""
+                for start in range(0, len(paragraph), limit):
+                    chunks.append(paragraph[start:start + limit])
+                continue
+            candidate = f"{current}\n{paragraph}" if current else paragraph
+            if len(candidate) > limit:
+                chunks.append(current)
+                current = paragraph
+            else:
+                current = candidate
+        if current:
+            chunks.append(current)
+        return chunks or [content[:limit]]
+
+    async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
+        return {"name": self._channel_names.get(chat_id) or chat_id, "type": "channel", "chat_id": chat_id}
+
+
+async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
+                           media_files: Optional[list[str]] = None, force_document: bool = False) -> dict[str, Any]:
+    """Out-of-process delivery for cron jobs running apart from the gateway (send_message tool)."""
+    extra = getattr(pconfig, "extra", {}) or {}
+    token = str(_env_or_extra(extra, "HAVEN_TOKEN", "token") or "").strip()
+    base = str(_env_or_extra(extra, "HAVEN_BASE_URL", "base_url") or "").rstrip("/")
+    if not token or not base:
+        return send_error("HAVEN_TOKEN and HAVEN_BASE_URL must be configured")
+    body = {"content": message[:MAX_MESSAGE_LENGTH]}
+    if thread_id:
+        body["thread_id"] = str(thread_id)
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(f"{base}/api/webhooks/{token}", json=body)
+            if response.status_code >= 400:
+                return send_error(f"Haven standalone send failed: HTTP {response.status_code}")
+            data = json.loads(response.text or "{}")
+            return {"success": True, "message_id": str(data.get("message_id") or "")}
+    except Exception as e:
+        logger.debug("Haven standalone send raised", exc_info=True)
+        return send_error(f"Haven standalone send failed: {e}")
+
+
+def register(ctx):
+    """Plugin entry point: called by the Hermes plugin system."""
+    ctx.register_platform(
+        name="haven",
+        label="Haven",
+        dashboard_description="Relay messages between a Haven channel and Hermes via Haven's webhook bot API.",
+        docs_url="https://github.com/ancsemi/Haven/blob/main/GUIDE.md#bot--webhook-developer-guide",
+        adapter_factory=HavenAdapter,
+        check_fn=check_haven_requirements,
+        is_connected=_is_connected,
+        required_env=["HAVEN_TOKEN", "HAVEN_BASE_URL", "HAVEN_CALLBACK_SECRET"],
+        install_hint="pip install httpx (already in the Hermes venv)",
+        env_enablement_fn=_env_enablement,
+        cron_deliver_env_var="HAVEN_HOME_CHANNEL",
+        standalone_sender_fn=_standalone_send,
+        allowed_users_env="HAVEN_ALLOWED_USERS",
+        allow_all_env="HAVEN_ALLOW_ALL_USERS",
+        max_message_length=MAX_MESSAGE_LENGTH,
+        emoji="⬡",
+        pii_safe=False,
+        allow_update_command=True,
+        platform_hint=(
+            "You are chatting via Haven, a self-hosted Discord alternative. Messages render "
+            "Discord-flavoured markdown (bold, italics, links, code blocks, spoilers, mentions) and are "
+            "capped at 4000 characters; long replies are split automatically. The bot posts into one "
+            "assigned channel and hears it through signed callbacks; DMs never reach it. Rate limit: 30 "
+            "webhook requests per minute, so never spam sends. Slash commands the user sees start with "
+            "the registered command word; other '/' text arrives verbatim."
+        ),
+    )
