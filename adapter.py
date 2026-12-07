@@ -62,6 +62,7 @@ except ImportError:  # gated by check_haven_requirements(); keep importable for 
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_LENGTH = 4000  # Haven webhook content cap
+DEFAULT_REPLY_CHUNK = 2400  # our chunk size: comfortably under the server cap
 DEFAULT_BIND = "127.0.0.1:8646"
 DEFAULT_PATH = "/haven-callback"
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -181,6 +182,22 @@ class HavenAdapter(BasePlatformAdapter):
         self.bot_name = str(_env_or_extra(extra, "HAVEN_BOT_NAME", "bot_name") or "").strip()
         self.register_command = str(_env_or_extra(extra, "HAVEN_REGISTER_COMMAND", "register_command") or "ask").strip()
         self.home_channel = str(_env_or_extra(extra, "HAVEN_HOME_CHANNEL", "home_channel") or "").strip()
+        # Optional second Haven install (e.g. the LAN server behind the WAN one). Same
+        # adapter serves both: connect() probes each, and a transport failure on one
+        # transparently retries the request on the other.
+        _sec_base = str(_env_or_extra(extra, "HAVEN_SECONDARY_BASE_URL", "secondary_base_url") or "").rstrip("/")
+        _sec_token = str(_env_or_extra(extra, "HAVEN_SECONDARY_TOKEN", "secondary_token") or "").strip()
+        _sec_secret = str(_env_or_extra(extra, "HAVEN_SECONDARY_CALLBACK_SECRET", "secondary_callback_secret") or "").strip()
+        self.secondary_base_url = _sec_base
+        self.secondary_token = _sec_token
+        self.secondary_callback_secret = _sec_secret
+        self._servers: list[tuple[str, str, str]] = []
+        if self.token and self.base_url:
+            self._servers.append((self.token, self.base_url, self.callback_secret))
+        if _sec_token and _sec_base:
+            self._servers.append((_sec_token, _sec_base, _sec_secret))
+        self._active = 0
+        self.all_callback_secrets = [s for _, _, s in self._servers if s]
         self.allowed_users: list = list(extra.get("allowed_users") or [])
         self._allowed_users: set = {str(u).strip().lower() for u in self.allowed_users if str(u).strip()}
         self.allow_all_users = _truthy_extra(extra, "HAVEN_ALLOW_ALL_USERS", "allow_all_users", False)
@@ -188,7 +205,7 @@ class HavenAdapter(BasePlatformAdapter):
         # Self-hosted Haven servers ship a self-signed cert (see Haven's own GUIDE.md), so the
         # TLS probe fails by default on LAN installs. Opt in explicitly; never default-on.
         self.insecure_tls = _truthy_extra(extra, "HAVEN_INSECURE_TLS", "insecure_tls", False)
-        self.max_message_length = int(extra.get("max_message_length") or MAX_MESSAGE_LENGTH)
+        self.max_message_length = int(extra.get("max_message_length") or DEFAULT_REPLY_CHUNK)
         self._client: Optional[Any] = None
         self._server: Optional[HavenCallbackServer] = None
         self._dedup = MessageDeduplicator()
@@ -207,10 +224,10 @@ class HavenAdapter(BasePlatformAdapter):
     # ── connection ────────────────────────────────────────────────────────────
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
-        if not self.token or not self.base_url:
+        if not self._servers:
             logger.error("Haven: HAVEN_TOKEN and HAVEN_BASE_URL must be set")
             return self._fail("config_missing", "HAVEN_TOKEN and HAVEN_BASE_URL must be set", retryable=False)
-        if not self.callback_secret:
+        if not any(secret for _, _, secret in self._servers):
             return self._fail("config_missing", "HAVEN_CALLBACK_SECRET must be set (Haven signs every inbound callback)", retryable=False)
         if not check_haven_requirements():
             return self._fail("deps_missing", "Haven adapter needs httpx", retryable=False)
@@ -218,10 +235,23 @@ class HavenAdapter(BasePlatformAdapter):
         if not self._acquire_platform_lock("haven", fingerprint, "Haven webhook token"):
             return False
         self._client = httpx.AsyncClient(timeout=30.0, verify=not self.insecure_tls)
-        try:
-            probe = await self._request("GET", "/api/version", tries=2)
-        except Exception as e:
-            return self._fail("connect_failed", f"Haven server unreachable: {e}", retryable=True)
+        connected = False
+        last_error: Optional[str] = None
+        for i, (token, base_url, secret) in enumerate(self._servers):
+            if not secret:
+                continue
+            self._active = i
+            for _k, _v in zip(("token", "base_url", "callback_secret"), self._servers[i]):
+                setattr(self, _k, _v)
+            try:
+                probe = await self._request("GET", "/api/version", tries=1)
+                connected = True
+                break
+            except Exception as e:
+                last_error = str(e)[:120]
+                logger.info("Haven: server %s unreachable (%s); trying configured fallback", base_url, last_error)
+        if not connected:
+            return self._fail("connect_failed", f"All Haven servers unreachable: {last_error}", retryable=True)
         self._loop = asyncio.get_running_loop()
         try:
             self._server = HavenCallbackServer(self, self.callback_bind, self.callback_path)
@@ -260,18 +290,37 @@ class HavenAdapter(BasePlatformAdapter):
         if self._client is None:
             raise RuntimeError("Haven HTTP client is not initialised")
         url = f"{self.base_url}{path}"
+        tried = 0
         for attempt in range(tries + 1):
             kwargs: dict[str, Any] = {}
             if multipart is not None:
                 kwargs["files"] = multipart
             elif body is not None:
                 kwargs["json"] = body
-            response = await self._client.request(method, url, **kwargs)
-            if response.status_code == 429:  # Haven: 30 webhook requests per minute
-                if attempt < tries:
-                    await asyncio.sleep(2.5)
+            try:
+                response = await self._client.request(method, url, **kwargs)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout,
+                    httpx.DNSTimeout, httpx.RemoteProtocolError) as e:
+                if tried < len(self._servers) - 1 and len(self._servers) > 1:
+                    self._active = (self._active + 1) % len(self._servers)
+                    for _k, _v in zip(("token", "base_url", "callback_secret"),
+                                      self._servers[self._active]):
+                        setattr(self, _k, _v)
+                    url = f"{self.base_url}{path}"
+                    tried += 1
+                    logger.info("Haven: transport failure on %s; retrying on fallback server", url)
                     continue
-                raise RuntimeError("rate limited (30 requests/minute per IP)")
+                raise RuntimeError(f"transport failure: {e}") from e
+            if response.status_code == 429:  # Haven: 30 webhook requests per minute
+                if attempt >= tries:
+                    raise RuntimeError("rate limited (30 requests/minute per IP)")
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    wait = float(retry_after) if retry_after else 2.5
+                except (TypeError, ValueError):
+                    wait = 2.5
+                await asyncio.sleep(min(max(wait, 2.5) * (attempt + 1), 30.0))
+                continue
             if response.status_code >= 400:
                 snippet = response.text[:200].replace("\n", " ")
                 raise RuntimeError(f"HTTP {response.status_code}: {snippet}")
@@ -287,13 +336,17 @@ class HavenAdapter(BasePlatformAdapter):
     # ── inbound (Haven → callback listener → adapter) ──────────────────────
 
     def _verify_signature(self, body: bytes, header: str) -> bool:
-        if not self.callback_secret or not header:
+        secrets = [s for s in self.all_callback_secrets if s]
+        if not secrets or not header:
             return False
-        digest = hmac.new(self.callback_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-        # Haven emits `sha256=<hex>` for message callbacks (src/socketHandlers/index.js
-        # message path) but a bare hex digest for slash-command callbacks, so accept both.
         header = header.strip()
-        return any(hmac.compare_digest(cand, header) for cand in (f"sha256={digest}", digest))
+        for cand in secrets:
+            digest = hmac.new(cand.encode("utf-8"), body, hashlib.sha256).hexdigest()
+            # Haven emits `sha256=<hex>` for message callbacks (src/socketHandlers/index.js
+            # message path) but a bare hex digest for slash-command callbacks, so accept both.
+            if any(hmac.compare_digest(c, header) for c in (f"sha256={digest}", digest)):
+                return True
+        return False
 
     def _schedule(self, payload: dict) -> bool:
         """Hand the event to the gateway loop; the HTTP thread answers Haven 2xx right away."""
@@ -334,6 +387,16 @@ class HavenAdapter(BasePlatformAdapter):
         if self.bot_name and f"@{self.bot_name.lower()}" in content.lower():
             return True
         return reply_to is not None and str(reply_to) in set(self._sent_ids)
+
+    async def reauthorize_native_roles(self, source):
+        """Session-ingress re-auth seam (gateway/session_ingress_context.py:249): the runner
+        calls this when a role_authorized flag needs an adapter-owned check instead of the
+        user allowlist. Haven bot posts carry our synthetic identity (bot:<channel>) which
+        can never match HAVEN_ALLOWED_USERS; the callbacks themselves are HMAC-verified
+        service traffic, so the role grant is the adapter's call. Human posters still
+        route through the direct allowlist/pairing verdicts before this hook runs."""
+        uid = str(getattr(source, "user_id", "") or "")
+        return uid.startswith("bot:")
 
     async def _handle_message_event(self, payload: dict) -> None:
         message = payload.get("message") or {}
@@ -376,6 +439,12 @@ class HavenAdapter(BasePlatformAdapter):
             user_id=user_id,
             user_name=username,
             message_id=message_id,
+            # Bot posts carry a synthetic identity, so the runner's user allowlist
+            # (HAVEN_ALLOWED_USERS) can never match them. These callbacks are HMAC-
+            # verified (adapter-authenticated service traffic, no human sender to
+            # allowlist), so delegate the role grant to the adapter — same seam
+            # Discord uses for DISCORD_ALLOWED_ROLES.
+            role_authorized=is_bot_post,
         )
         text = content or str(message.get("content") or "")
         media_urls, media_types = ([], [])
@@ -598,16 +667,32 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
     base = str(_env_or_extra(extra, "HAVEN_BASE_URL", "base_url") or "").rstrip("/")
     if not token or not base:
         return send_error("HAVEN_TOKEN and HAVEN_BASE_URL must be configured")
-    body = {"content": message[:MAX_MESSAGE_LENGTH]}
-    if thread_id:
-        body["thread_id"] = str(thread_id)
+    chunks = [message[i:i + DEFAULT_REPLY_CHUNK] for i in range(0, len(message), DEFAULT_REPLY_CHUNK)]
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(f"{base}/api/webhooks/{token}", json=body)
-            if response.status_code >= 400:
-                return send_error(f"Haven standalone send failed: HTTP {response.status_code}")
-            data = json.loads(response.text or "{}")
-            return {"success": True, "message_id": str(data.get("message_id") or "")}
+            last_id = ""
+            for idx, part in enumerate(chunks):
+                body = {"content": part}
+                if thread_id:
+                    body["thread_id"] = str(thread_id)
+                for attempt in range(4):
+                    response = await client.post(f"{base}/api/webhooks/{token}", json=body)
+                    if response.status_code == 429:
+                        retry_after = response.headers.get("Retry-After")
+                        try:
+                            wait = float(retry_after) if retry_after else 2.5
+                        except (TypeError, ValueError):
+                            wait = 2.5
+                        await asyncio.sleep(min(max(wait, 2.5) * (attempt + 1), 30.0))
+                        continue
+                    break
+                if response.status_code >= 400:
+                    return send_error(f"Haven standalone send failed: HTTP {response.status_code} (chunk {idx + 1}/{len(chunks)})")
+                data = json.loads(response.text or "{}")
+                last_id = str(data.get("message_id") or last_id)
+                if idx + 1 < len(chunks):
+                    await asyncio.sleep(2.1)  # 30 requests/minute limiter
+            return {"success": True, "message_id": last_id, "chunks": len(chunks)}
     except Exception as e:
         logger.debug("Haven standalone send raised", exc_info=True)
         return send_error(f"Haven standalone send failed: {e}")
@@ -630,7 +715,7 @@ def register(ctx):
         standalone_sender_fn=_standalone_send,
         allowed_users_env="HAVEN_ALLOWED_USERS",
         allow_all_env="HAVEN_ALLOW_ALL_USERS",
-        max_message_length=MAX_MESSAGE_LENGTH,
+        max_message_length=DEFAULT_REPLY_CHUNK,
         emoji="⬡",
         pii_safe=False,
         allow_update_command=True,
