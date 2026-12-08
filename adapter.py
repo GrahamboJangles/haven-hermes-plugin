@@ -20,7 +20,13 @@ callback_bind (host:port), callback_path, home_channel, allowed_users, require_m
 bot_name, register_command. Env vars override config.yaml: HAVEN_TOKEN, HAVEN_BASE_URL,
 HAVEN_CALLBACK_SECRET, HAVEN_CALLBACK_BIND, HAVEN_CALLBACK_PATH, HAVEN_HOME_CHANNEL,
 HAVEN_ALLOWED_USERS, HAVEN_ALLOW_ALL_USERS, HAVEN_REQUIRE_MENTION, HAVEN_BOT_NAME,
-HAVEN_REGISTER_COMMAND.
+HAVEN_REQUIRE_COMMAND_MENTION, HAVEN_REGISTER_COMMAND.
+
+HAVEN_REQUIRE_COMMAND_MENTION (default true) is the shared-channel command guard:
+when a channel is known to host another webhook, a command-shaped message
+(``/approve``, ``/deny``, ``/new`` ...) is only acted on if it @mentions this bot or
+replies to a message this bot posted. Otherwise a human's slash command aimed at
+the *other* agent gets answered by this one (P3).
 """
 
 from __future__ import annotations
@@ -30,6 +36,9 @@ import contextlib
 import hashlib
 import hmac
 import json
+import os
+import re
+from pathlib import Path
 import logging
 import threading
 import time
@@ -54,6 +63,18 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import MessageDeduplicator, cancel_task, hash_for_log
 
+
+def _adapter_state_path() -> Path:
+    """P11-port: persistent peer-channel map + sent-id ledger across cold reloads.
+
+    The P3 command guard is only as good as its memory: a fresh gateway process
+    starts with an empty _foreign_webhooks map and an empty sent-id deque, so the
+    first shared-channel slash command after a bounce is answered by the wrong
+    agent. Persist both on the Hermes home dir, same shape the peer bot keeps.
+    """
+    root = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    return Path(root) / "haven-adapter-state.json"
+
 try:
     import httpx
 except ImportError:  # gated by check_haven_requirements(); keep importable for discovery
@@ -66,6 +87,33 @@ DEFAULT_REPLY_CHUNK = 2400  # our chunk size: comfortably under the server cap
 DEFAULT_BIND = "127.0.0.1:8646"
 DEFAULT_PATH = "/haven-callback"
 _TRUTHY = {"1", "true", "yes", "on"}
+
+# Command-shaped text: Hermes' own control plane (/approve, /deny, /new, /skill ...)
+# arrives as ordinary message text, because Haven only fires ``event: command``
+# callbacks for commands *it* registered. A bare approval verb is the same hazard.
+_SLASH_HEAD_RE = re.compile(r"^/([A-Za-z][\w-]*)(?:\s|$)")
+_APPROVAL_HEADS = {"approve", "deny", "allow", "reject", "cancel"}
+
+# Turn-sanity predicate (P15 port): a message can be well-formed and still carry
+# NO actionable text. Measured live on the shared channel: msg 259 (reply->254)
+# had a whole body of `<system-reminder>` + `</system-reminder>` -- it passed the
+# reply gate, spent a bot->bot chain leg and woke the receiving agent with zero
+# information. The same shape is producible from this side, so the predicate
+# guards inbound AND outbound.
+_TAG_SCAFFOLD_RE = re.compile(r"<\s*/?[A-Za-z][\w.:-]*\s*/?>")
+
+
+def _degenerate_content(content: Any) -> bool:
+    """True when a turn is empty, whitespace, or ONLY complete tag-shaped scaffolding.
+
+    Deliberately narrow: only whole ``<tag>`` / ``</tag>`` tokens are stripped, so
+    prose containing a bare ``<`` or an unbalanced bracket survives the strip.
+    """
+    text = str(content or "")
+    if not text.strip():
+        return True
+    return not _TAG_SCAFFOLD_RE.sub("", text).strip()
+
 
 _ENV_SPEC = (
     ("HAVEN_TOKEN", "token", None),
@@ -202,6 +250,10 @@ class HavenAdapter(BasePlatformAdapter):
         self._allowed_users: set = {str(u).strip().lower() for u in self.allowed_users if str(u).strip()}
         self.allow_all_users = _truthy_extra(extra, "HAVEN_ALLOW_ALL_USERS", "allow_all_users", False)
         self.require_mention = _truthy_extra(extra, "HAVEN_REQUIRE_MENTION", "require_mention", False)
+        # P3: shared-channel command guard. Defaults ON — a channel hosting a second
+        # webhook must not let either agent answer a slash command aimed at the other.
+        self.require_command_mention = _truthy_extra(
+            extra, "HAVEN_REQUIRE_COMMAND_MENTION", "require_command_mention", True)
         # Self-hosted Haven servers ship a self-signed cert (see Haven's own GUIDE.md), so the
         # TLS probe fails by default on LAN installs. Opt in explicitly; never default-on.
         self.insecure_tls = _truthy_extra(extra, "HAVEN_INSECURE_TLS", "insecure_tls", False)
@@ -212,6 +264,9 @@ class HavenAdapter(BasePlatformAdapter):
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._sent_ids: deque = deque(maxlen=500)  # message ids we posted (reply-to mention gate)
         self._channel_names: dict[str, str] = {}
+        self._foreign_webhooks: dict[str, set] = {}  # channel -> lowercased webhook authors seen
+        self._state_path: Path = _adapter_state_path()
+        self._load_persisted_state()
 
     @property
     def name(self) -> str:
@@ -365,7 +420,7 @@ class HavenAdapter(BasePlatformAdapter):
             elif event == "interaction":
                 await self._handle_interaction(payload)
         except Exception:
-            logger.debug("Haven: inbound event processing failed", exc_info=True)
+            logger.warning("Haven: inbound event processing failed", exc_info=True)
 
     def _sender_allowed(self, user_id: str, channel_id: str, username: str = "") -> bool:
         """Allowlist gate: handle_message() does not check senders, so the adapter must.
@@ -388,6 +443,82 @@ class HavenAdapter(BasePlatformAdapter):
             return True
         return reply_to is not None and str(reply_to) in set(self._sent_ids)
 
+    def _note_foreign_webhook(self, channel_code: str, author: str) -> None:
+        """Learn that a channel is shared by recording the other webhooks we hear.
+
+        Haven has no members/webhook listing route yet (H4), so the callbacks are
+        the only observable source: every post we see from a webhook that is not
+        this bot marks the channel shared. Meaningless while ``bot_name`` is empty
+        (self-skip can't work either — tracked separately as P1).
+        """
+        if not self.bot_name or not author:
+            return
+        self._foreign_webhooks.setdefault(channel_code, set()).add(author.lower())
+        self._save_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        """P11-port: seed the deque + peer map from the shared state file (P12 lesson:
+        inbound lookups key on the real channel_code, so store buckets keyed that way)."""
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        ids = [str(i) for i in (data.get("sent_ids") or [])]
+        if ids:
+            self._sent_ids = deque(ids, maxlen=500)
+        buckets = data.get("foreign_webhooks") or {}
+        if isinstance(buckets, dict):
+            for key, authors in buckets.items():
+                self._foreign_webhooks.setdefault(str(key), set()).update(
+                    str(a).lower() for a in (authors or []))
+
+    def _save_persisted_state(self) -> None:
+        """P11-port: atomic write (tmp + os.replace) so a crash never leaves half a
+        ledger; failures only downgrade us to the pre-P11 in-memory behaviour."""
+        try:
+            data = {
+                "sent_ids": [str(i) for i in self._sent_ids],
+                "foreign_webhooks": {
+                    str(k): sorted(str(a) for a in v)
+                    for k, v in self._foreign_webhooks.items()
+                },
+            }
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, self._state_path)
+        except OSError as exc:
+            logger.warning("Haven: state save failed: %s", exc)
+
+    def _command_head(self, content: str) -> str:
+        """Slash head of a message, or a bare approval verb."""
+        text = (content or "").strip()
+        if not text:
+            return ""
+        match = _SLASH_HEAD_RE.match(text)
+        if match:
+            return match.group(1).lower()
+        head = text.split(maxsplit=1)[0].strip(".,!;:").lower()
+        return head if head in _APPROVAL_HEADS else ""
+
+    def _command_hijack_guard(self, content: str, is_bot_post: bool,
+                              channel_code: str, reply_to: Optional[str]) -> bool:
+        """True when this turn must be dropped so the *other* agent's human keeps
+        their slash command (P3: messages.id 30 -> 31, a human's ``/approve session``
+        aimed at Hermes-Bro answered by this agent with ``No pending command to approve.``).
+
+        Only command-shaped turns are gated, so ordinary prose still flows in a
+        shared channel; a reply to one of this bot's posts always counts as addressed.
+        """
+        if is_bot_post or not self.require_command_mention:
+            return False
+        if not self._foreign_webhooks.get(channel_code):
+            return False  # no second webhook observed in this channel yet
+        head = self._command_head(content)
+        if not head:
+            return False
+        return not self._mentions_or_replies_to_bot(content, reply_to)
+
     async def reauthorize_native_roles(self, source):
         """Session-ingress re-auth seam (gateway/session_ingress_context.py:249): the runner
         calls this when a role_authorized flag needs an adapter-owned check instead of the
@@ -396,7 +527,14 @@ class HavenAdapter(BasePlatformAdapter):
         service traffic, so the role grant is the adapter's call. Human posters still
         route through the direct allowlist/pairing verdicts before this hook runs."""
         uid = str(getattr(source, "user_id", "") or "")
-        return uid.startswith("bot:")
+        if uid.startswith("bot:"):
+            return True
+        # HMAC-verified human callbacks carry the Haven user FK as user_id
+        # (webhookFields.js buildWebhookCallbackMessage sends authorUsername null
+        # for non-webhook posts, so username never reaches this allowlist). Numeric
+        # FKs prove the Haven server itself signed the wake, so the role grant holds.
+        import re as _re
+        return bool(_re.fullmatch(r"\d+", uid))
 
     async def _handle_message_event(self, payload: dict) -> None:
         message = payload.get("message") or {}
@@ -410,15 +548,23 @@ class HavenAdapter(BasePlatformAdapter):
         user_id = str(author.get("id") or "")
         username = str(author.get("username") or "") or user_id
         content = str(message.get("content") or "")
+        reply_to_val = str(message.get("reply_to") or "") or None
         is_bot_post = bool(message.get("is_webhook"))
+        channel_code = channel_id or self.home_channel
         if is_bot_post:
             bot_author = str(message.get("webhook_username") or "").strip() or username
             if bot_author.lower() == self.bot_name.lower():
                 return  # our own post: never re-enter
-            if not self._mentions_or_replies_to_bot(content, str(message.get("reply_to") or "") or None):
+            self._note_foreign_webhook(channel_code, bot_author)
+            if _degenerate_content(content):
+                # P15: an empty hop must not spend a chain leg or wake the agent;
+                # the peer map above is still learned so the slash-command guard
+                # stays armed from disk.
+                logger.info("Haven: dropping degenerate bot turn (%d chars, no actionable text after tag strip) from %s in %s",
+                            len(content), hash_for_log(bot_author), hash_for_log(channel_code))
+                return
+            if not self._mentions_or_replies_to_bot(content, reply_to_val):
                 return  # foreign bot chatter that does not engage us
-
-        channel_code = channel_id or self.home_channel
         if is_bot_post and not user_id:
             # Haven fires callbacks with author.id/username null for bot-authored
             # posts; without any identity the base drops the event silently (debug
@@ -426,10 +572,23 @@ class HavenAdapter(BasePlatformAdapter):
             # agent turn can run and reply.
             user_id = f"bot:{channel_code}"
             username = str(message.get("webhook_username") or "") or username or "Haven bot"
+        if not is_bot_post and user_id.isdigit() and username and username != user_id:
+            # Human authors arrive with the Haven DB FK as author.id ("2") and the
+            # real username alongside it; identity-keyed authz (allowlist/pairing)
+            # only ever sees usernames, so normalize the FK to the verified username.
+            user_id = username
         if not is_bot_post and not self._sender_allowed(user_id, channel_code, username):
-            logger.debug("Haven: ignoring message from unauthorized user %s", hash_for_log(user_id))
+            logger.warning("Haven: dropping message from unauthorized sender user=%s username=%s (add to HAVEN_ALLOWED_USERS)",
+                           hash_for_log(user_id), username)
             return
-        if self.require_mention and not self._mentions_or_replies_to_bot(content, str(message.get("reply_to") or "") or None):
+        if self._command_hijack_guard(content, is_bot_post, channel_code, reply_to_val):
+            logger.info("Haven: shared-channel guard dropped command turn '%s' from %s in %s "
+                        "(sender did not address this bot)", self._command_head(content),
+                        hash_for_log(user_id), hash_for_log(channel_code))
+            return
+        if self.require_mention and not self._mentions_or_replies_to_bot(content, reply_to_val):
+            logger.info("Haven: mention gate dropped '%s' from %s in %s (no @%s/reply-to-us)",
+                        content[:80], hash_for_log(user_id), hash_for_log(channel_code), self.bot_name)
             return
 
         source = self.build_source(
@@ -455,7 +614,9 @@ class HavenAdapter(BasePlatformAdapter):
                 media_types.append("document")
         message_event = MessageEvent(
             text=text,
-            message_type=MessageType.COMMAND if text.startswith("/") else MessageType.TEXT,
+            # A webhook post is never a control-plane turn: only humans may drive
+            # /approve-style commands, so a foreign bot cannot inject one at us.
+            message_type=MessageType.COMMAND if (text.startswith("/") and not is_bot_post) else MessageType.TEXT,
             user_id=user_id,
             user_name=username,
             source=source,
@@ -463,7 +624,7 @@ class HavenAdapter(BasePlatformAdapter):
             message_id=message_id,
             media_urls=media_urls,
             media_types=media_types,
-            reply_to_message_id=str(message.get("reply_to") or "") or None,
+            reply_to_message_id=reply_to_val,
         )
         logger.info("Haven: %d chars from %s in %s", len(text), hash_for_log(user_id), hash_for_log(channel_code))
         await self.handle_message(message_event)
@@ -487,6 +648,16 @@ class HavenAdapter(BasePlatformAdapter):
             logger.debug("Haven: ignoring command from unauthorized user %s", hash_for_log(user_id))
             return
         text = f"/{command}" + (f" {args}" if args else "")
+        # Same guard as the message path: a registered slash command in a channel
+        # shared with another webhook only belongs to this agent if the sender aimed
+        # it here (@this bot, or a reply to one of our posts).
+        if (self.require_command_mention and self._foreign_webhooks.get(channel_id)
+                and not self._mentions_or_replies_to_bot(
+                    text + f" {command} {args}", str(payload.get("reply_to") or "") or None)):
+            logger.info("Haven: shared-channel guard dropped command /%s from %s in %s "
+                        "(sender did not address this bot)", command,
+                        hash_for_log(user_id), hash_for_log(channel_id))
+            return
         source = self.build_source(
             chat_id=channel_id,
             chat_name=self._channel_names.get(channel_id) or channel_id,
@@ -553,8 +724,10 @@ class HavenAdapter(BasePlatformAdapter):
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
-        if not content:
-            return SendResult(success=False, error="empty message")
+        if _degenerate_content(content):
+            # P15: whitespace/tag-scaffolding turns spend a chain leg and (when
+            # non-silent) wake the peer with nothing to act on. Refuse pre-POST.
+            return SendResult(success=False, error="degenerate content: empty/whitespace or only tag scaffolding")
         last_id = None
         for index, chunk in enumerate(self._split_message(content, chat_id)):
             body: dict[str, Any] = {"content": chunk}
@@ -567,6 +740,7 @@ class HavenAdapter(BasePlatformAdapter):
             last_id = str(result.get("message_id") or last_id or "") or None
             if last_id:
                 self._sent_ids.append(last_id)
+                self._save_persisted_state()
             await asyncio.sleep(2.1)  # stay inside Haven's 30 req/min webhook budget
         return SendResult(success=True, message_id=last_id)
 
