@@ -438,10 +438,18 @@ class HavenAdapter(BasePlatformAdapter):
             return False
         return True
 
-    def _mentions_or_replies_to_bot(self, content: str, reply_to: Optional[str]) -> bool:
+    def _mentions_or_replies_to_bot(self, content: str, reply_to: Optional[str],
+                                    thread_id: Optional[str] = None) -> bool:
+        """@mention, a reply to one of our posts, OR a post inside a thread we
+        started (Haven thread replies carry thread_id = root id, reply_to often
+        null) — a human replying in our thread is treated as if they @mentioned."""
         if self.bot_name and f"@{self.bot_name.lower()}" in content.lower():
             return True
-        return reply_to is not None and str(reply_to) in set(self._sent_ids)
+        ids = set(self._sent_ids)
+        for anchor in (reply_to, thread_id):
+            if anchor is not None and str(anchor) in ids:
+                return True
+        return False
 
     def _note_foreign_webhook(self, channel_code: str, author: str) -> None:
         """Learn that a channel is shared by recording the other webhooks we hear.
@@ -502,7 +510,8 @@ class HavenAdapter(BasePlatformAdapter):
         return head if head in _APPROVAL_HEADS else ""
 
     def _command_hijack_guard(self, content: str, is_bot_post: bool,
-                              channel_code: str, reply_to: Optional[str]) -> bool:
+                              channel_code: str, reply_to: Optional[str],
+                              thread_id: Optional[str] = None) -> bool:
         """True when this turn must be dropped so the *other* agent's human keeps
         their slash command (P3: messages.id 30 -> 31, a human's ``/approve session``
         aimed at Hermes-Bro answered by this agent with ``No pending command to approve.``).
@@ -517,7 +526,7 @@ class HavenAdapter(BasePlatformAdapter):
         head = self._command_head(content)
         if not head:
             return False
-        return not self._mentions_or_replies_to_bot(content, reply_to)
+        return not self._mentions_or_replies_to_bot(content, reply_to, thread_id)
 
     async def reauthorize_native_roles(self, source):
         """Session-ingress re-auth seam (gateway/session_ingress_context.py:249): the runner
@@ -549,6 +558,7 @@ class HavenAdapter(BasePlatformAdapter):
         username = str(author.get("username") or "") or user_id
         content = str(message.get("content") or "")
         reply_to_val = str(message.get("reply_to") or "") or None
+        thread_val = str(message.get("thread_id") or "") or None
         is_bot_post = bool(message.get("is_webhook"))
         channel_code = channel_id or self.home_channel
         if is_bot_post:
@@ -563,7 +573,7 @@ class HavenAdapter(BasePlatformAdapter):
                 logger.info("Haven: dropping degenerate bot turn (%d chars, no actionable text after tag strip) from %s in %s",
                             len(content), hash_for_log(bot_author), hash_for_log(channel_code))
                 return
-            if not self._mentions_or_replies_to_bot(content, reply_to_val):
+            if not self._mentions_or_replies_to_bot(content, reply_to_val, thread_val):
                 return  # foreign bot chatter that does not engage us
         if is_bot_post and not user_id:
             # Haven fires callbacks with author.id/username null for bot-authored
@@ -581,12 +591,12 @@ class HavenAdapter(BasePlatformAdapter):
             logger.warning("Haven: dropping message from unauthorized sender user=%s username=%s (add to HAVEN_ALLOWED_USERS)",
                            hash_for_log(user_id), username)
             return
-        if self._command_hijack_guard(content, is_bot_post, channel_code, reply_to_val):
+        if self._command_hijack_guard(content, is_bot_post, channel_code, reply_to_val, thread_val):
             logger.info("Haven: shared-channel guard dropped command turn '%s' from %s in %s "
                         "(sender did not address this bot)", self._command_head(content),
                         hash_for_log(user_id), hash_for_log(channel_code))
             return
-        if self.require_mention and not self._mentions_or_replies_to_bot(content, reply_to_val):
+        if self.require_mention and not self._mentions_or_replies_to_bot(content, reply_to_val, thread_val):
             logger.info("Haven: mention gate dropped '%s' from %s in %s (no @%s/reply-to-us)",
                         content[:80], hash_for_log(user_id), hash_for_log(channel_code), self.bot_name)
             return
@@ -653,7 +663,9 @@ class HavenAdapter(BasePlatformAdapter):
         # it here (@this bot, or a reply to one of our posts).
         if (self.require_command_mention and self._foreign_webhooks.get(channel_id)
                 and not self._mentions_or_replies_to_bot(
-                    text + f" {command} {args}", str(payload.get("reply_to") or "") or None)):
+                    text + f" {command} {args}",
+                    str(payload.get("reply_to") or "") or None,
+                    str(payload.get("thread_id") or "") or None)):
             logger.info("Haven: shared-channel guard dropped command /%s from %s in %s "
                         "(sender did not address this bot)", command,
                         hash_for_log(user_id), hash_for_log(channel_id))
