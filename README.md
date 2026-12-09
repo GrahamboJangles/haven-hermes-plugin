@@ -14,6 +14,23 @@ Haven channel ◀──POST /api/webhooks/<token>──────────�
 - **Inbound:** Haven POSTs every message in the webhook's assigned channel to your registered `callback_url`, signed with `X-Haven-Signature: sha256=<HMAC-SHA256(secret, raw body)>`. The adapter serves that URL with a stdlib `ThreadingHTTPServer` listener — no extra deps beyond `httpx` (already in the Hermes venv).
 - **Outbound:** `POST {base}/api/webhooks/<token>` with `{"content": ...}`. Supports `reply_to`, attachments via `multipart/form-data`, edits (`PATCH .../messages/:id`), slash-command registration, and respects Haven's 30 req/min webhook budget (4000-char content cap, replies auto-chunked).
 
+## Interactive cards (gateway-style, like Hermes's Discord adapter)
+
+The adapter follows the Hermes gateway's card grammar so the runner's interactive prompts
+render natively on Haven (components are Discord-shaped; Haven 4.31.0 accepts them as-is):
+
+- **Exec approvals:** `send_exec_approval` renders Approve/Deny button cards
+  (`appr:<approval_id>:<choice>` custom ids). A tap resolves through
+  `approval.gate.resolve_gateway_approval_card` with the card's own request id — fail-closed
+  when the card is stale or the wait already timed out. Cards show the whole command
+  (base's Deny-only rule until then) and stay under Haven's 4000-char cap via `_EA_CARD_CAP`.
+- **Slash confirms** (`/reload mcp` …): Approve Once / Always Approve / Cancel buttons
+  (`sc:<choice>:<confirm_id>`), resolved via `approval.slash_confirm.resolve`.
+- **Clarify:** dropdown picks (`cl:<clarify_id>`) — already shipped.
+- **Reactions (👀 ack / ✅ done):** not possible from a webhook bot — Haven's `add-reaction`
+  is socket-only for logged-in accounts and the webhook REST has no reaction route.
+  Tracked as an issue upstream-side; see `docs/issues`.
+
 ## Layout
 
 ```

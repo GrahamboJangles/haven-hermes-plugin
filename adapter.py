@@ -42,6 +42,7 @@ from pathlib import Path
 import logging
 import threading
 import time
+import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
@@ -56,6 +57,7 @@ from gateway.platforms._shared import (
 )
 from gateway.platforms.base import (
     BasePlatformAdapter,
+    ExecApprovalPrompt,
     SendResult,
     cache_document_from_bytes,
     cache_image_from_bytes_async,
@@ -219,6 +221,11 @@ class HavenCallbackServer:
 class HavenAdapter(BasePlatformAdapter):
     """Async Haven adapter: local callback listener for inbound, webhook REST for outbound."""
 
+    # Platforms with a hard message cap set _EA_CARD_CAP so the exec-approval card
+    # (header + reason + deadline + fenced command) always fits; Haven's webhook cap
+    # is 4000 and components ride alongside the text.
+    _EA_CARD_CAP = 3600
+
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("haven"))
         extra = getattr(config, "extra", {}) or {}
@@ -266,6 +273,14 @@ class HavenAdapter(BasePlatformAdapter):
         self._channel_names: dict[str, str] = {}
         self._foreign_webhooks: dict[str, set] = {}  # channel -> lowercased webhook authors seen
         self._state_path: Path = _adapter_state_path()
+        # Interactive-prompt state (Discord-gateway style; see _send_exec_approval_prompt
+        # and send_slash_confirm). A card maps its approval_id to BOTH the gate request
+        # it answers and the session that waits on it; slash confirms map confirm_id ->
+        # session_key. Bounded FIFO: stale taps resolve to 0 and fail closed.
+        self._approval_requests: dict[str, str] = {}   # approval_id -> gate request_id
+        self._approval_taps: dict[str, str] = {}       # approval_id -> session_key
+        self._slash_confirm_state: dict[str, str] = {}  # confirm_id -> session_key
+        self._interactive_cache_size = 64
         self._load_persisted_state()
 
     @property
@@ -689,10 +704,19 @@ class HavenAdapter(BasePlatformAdapter):
         await self.handle_message(message_event)
 
     async def _handle_interaction(self, payload: dict) -> None:
-        """Button/dropdown clicks on our own messages. Clarify convention ``cl:<id>``."""
+        """Button/dropdown clicks on our own messages. Custom-id grammar (shared
+        with the Discord/WhatsApp gateway adapters): ``cl:<clarify_id>`` clarify
+        picks, ``appr:<approval_id>:<choice>`` exec-approval taps, and
+        ``sc:<choice>:<confirm_id>`` slash-confirm taps."""
         interaction = payload.get("interaction") or {}
         custom_id = str(interaction.get("custom_id") or "")
         if interaction.get("id") and self._dedup.is_duplicate(f"i:{interaction['id']}"):
+            return
+        if custom_id.startswith("appr:"):
+            await self._resolve_approval_click(interaction)
+            return
+        if custom_id.startswith("sc:"):
+            await self._resolve_confirm_click(interaction)
             return
         if not custom_id.startswith("cl:"):
             logger.debug("Haven: ignoring interaction %s", hash_for_log(custom_id))
@@ -716,6 +740,83 @@ class HavenAdapter(BasePlatformAdapter):
                 resolve_gateway_clarify(clarify_id, "\n".join(a for a in answers if a))
         except Exception:
             logger.debug("Haven: clarify interaction resolution failed", exc_info=True)
+
+    def _bounded_note(self, table: dict, key: str, value: str) -> None:
+        """Remember one interactive-prompt binding, FIFO-bounded: a bounced or long-running
+        gateway forgets the oldest cards, and a tap on a forgotten card resolves to count
+        0 (fail closed: the waiter already timed out and the command did not run)."""
+        table[str(key)] = str(value)
+        while len(table) > self._interactive_cache_size:
+            table.pop(next(iter(table)))
+
+    async def _resolve_approval_click(self, interaction: dict) -> None:
+        """A tap on an Approve/Deny button answers exactly the gate request that card
+        showed (same ``appr:<approval_id>:<choice>`` grammar as Discord's cards)."""
+        parts = str(interaction.get("custom_id") or "").split(":")
+        if len(parts) != 3:
+            return
+        _, approval_id, choice = parts
+        if choice not in ("once", "session", "always", "approve", "deny"):
+            return
+        session_key = self._approval_taps.pop(approval_id, "")
+        request_id = self._approval_requests.pop(approval_id, "")
+        user = interaction.get("user") or {}
+        actor = str(user.get("username") or user.get("id") or "") or None
+        message_id = str(interaction.get("message_id") or "") or None
+        if not session_key:
+            await self._reply_notice(message_id,
+                                     "That approval card is stale — run the command again if you still need it.")
+            return
+        try:
+            from approval import gate as approval_gate
+            count = approval_gate.resolve_gateway_approval_card(
+                session_key, choice, request_id,
+                actor_id=actor, extra=self.config.extra)
+        except Exception:
+            logger.warning("Haven: approval tap resolution failed", exc_info=True)
+            return
+        if count:
+            confirm = "⛔ Denied — the command will not run." if choice == "deny" \
+                      else "✅ Approved — the command will run."
+        else:
+            # count == 0: already answered, wrong tier for this card, or the wait
+            # timed out and the command was denied fail-closed. Never claim approval.
+            logger.info("Haven: approval tap matched no waiter (approval_id=%s)", approval_id)
+            confirm = "That approval has already been answered or expired — the command was not run."
+        await self._reply_notice(message_id, confirm)
+
+    async def _resolve_confirm_click(self, interaction: dict) -> None:
+        """A tap on an Approve Once / Always / Cancel slash-confirm button (grammar
+        ``sc:<choice>:<confirm_id>``) resolves via ``approval.slash_confirm.resolve``."""
+        parts = str(interaction.get("custom_id") or "").split(":")
+        if len(parts) != 3:
+            return
+        _, choice, confirm_id = parts
+        if choice not in ("once", "always", "cancel"):
+            return
+        session_key = self._slash_confirm_state.pop(confirm_id, "")
+        message_id = str(interaction.get("message_id") or "") or None
+        if not session_key:
+            await self._reply_notice(message_id, "That confirmation has expired.")
+            return
+        try:
+            from approval import slash_confirm as slash_confirm_mod
+            result_text = await slash_confirm_mod.resolve(str(session_key), str(confirm_id), choice)
+        except Exception:
+            logger.warning("Haven: slash-confirm tap resolution failed", exc_info=True)
+            return
+        if result_text:
+            await self._reply_notice(message_id, str(result_text))
+
+    async def _reply_notice(self, message_id: Optional[str], text: str) -> None:
+        """Best-effort threaded reply under the card the tap happened on."""
+        if not message_id:
+            return
+        try:
+            await self._request("POST", f"/api/webhooks/{self.token}",
+                                body={"content": text[:1000], "reply_to": str(message_id)})
+        except Exception:
+            logger.debug("Haven: reply notice failed", exc_info=True)
 
     def _attachment_to_cache(self, attachment: Any) -> Optional[str]:
         url = str((attachment or {}).get("url") or "")
@@ -785,6 +886,75 @@ class HavenAdapter(BasePlatformAdapter):
             logger.info("Haven: clarify components refused (%s); falling back to text", str(e)[:120])
             return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
         return SendResult(success=True, message_id=str(result.get("message_id") or "") or None)
+
+    # ── exec-approval + slash-confirm cards (Discord-gateway style) ──────
+
+    async def _send_exec_approval_prompt(self, prompt: ExecApprovalPrompt) -> SendResult:
+        """Render the base's approval card as Haven button components.
+
+        ``base.send_exec_approval`` built the shared text and the choice rows
+        (``prompt.actions`` = ``(label, choice, style)``); we only map rows to
+        buttons, with the Discord card grammar ``appr:<approval_id>:<choice>``
+        and a bounded approval_id -> request_id map so the tap answers exactly
+        the gate request this card showed (fail closed when the map forgot it).
+        """
+        approval_id = uuid.uuid4().hex[:12]
+        buttons = []
+        for label, choice, style in prompt.actions:
+            buttons.append({
+                "type": 2,
+                # Haven styles mirror Discord's: 1 primary, 2 secondary, 3 success, 4 danger.
+                "style": 4 if style == "danger" else 1,
+                "label": label[:80],
+                "custom_id": f"appr:{approval_id}:{choice}"[:100],
+            })
+        body: dict[str, Any] = {"content": prompt.text,
+                                "components": [{"type": 1, "components": buttons}]}
+        reply_to = str((prompt.metadata or {}).get("reply_to") or "") or None
+        if reply_to:
+            body["reply_to"] = reply_to
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}", body=body, tries=2)
+        except Exception as e:
+            # Components refused (old Haven build?): the plain-text card still lands
+            # and the human can answer with /approve or /deny as before.
+            logger.info("Haven: approval card components refused (%s); posting text only", str(e)[:120])
+            return await self.send(prompt.chat_id, prompt.text, reply_to=reply_to, metadata=prompt.metadata)
+        message_id = str(result.get("message_id") or "") or None
+        if message_id:
+            self._sent_ids.append(message_id)
+            self._save_persisted_state()
+        if prompt.session_key:
+            self._bounded_note(self._approval_taps, approval_id, prompt.session_key)
+        if prompt.request_id:
+            self._bounded_note(self._approval_requests, approval_id, prompt.request_id)
+        return SendResult(success=True, message_id=message_id)
+
+    async def send_slash_confirm(self, chat_id: str, title: str, message: str,
+                                 session_key: str, confirm_id: str,
+                                 metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Approve Once / Always Approve / Cancel buttons for slash-command confirms
+        (e.g. ``/reload mcp``). Taps resolve via ``approval.slash_confirm.resolve``."""
+        buttons = [
+            {"type": 2, "style": 1, "label": "Approve Once", "custom_id": f"sc:once:{confirm_id}"[:100]},
+            {"type": 2, "style": 3, "label": "Always Approve", "custom_id": f"sc:always:{confirm_id}"[:100]},
+            {"type": 2, "style": 4, "label": "Cancel", "custom_id": f"sc:cancel:{confirm_id}"[:100]},
+        ]
+        text = f"**{title}**\n\n{message}"[:MAX_MESSAGE_LENGTH]
+        body = {"content": text, "components": [{"type": 1, "components": buttons}]}
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}", body=body)
+        except Exception as e:
+            logger.info("Haven: slash-confirm components refused (%s); posting text", str(e)[:120])
+            return await self.send(chat_id, f"{title}\n\nReply /approve, /always or /cancel: {message}",
+                                   metadata=metadata)
+        message_id = str(result.get("message_id") or "") or None
+        if message_id:
+            self._sent_ids.append(message_id)
+            self._save_persisted_state()
+        if session_key and confirm_id:
+            self._bounded_note(self._slash_confirm_state, confirm_id, session_key)
+        return SendResult(success=True, message_id=message_id)
 
     async def _send_attachment(self, chat_id: str, path: str, caption: str = "") -> SendResult:
         from pathlib import Path
