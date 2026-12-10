@@ -281,6 +281,14 @@ class HavenAdapter(BasePlatformAdapter):
         self._approval_taps: dict[str, str] = {}       # approval_id -> session_key
         self._slash_confirm_state: dict[str, str] = {}  # confirm_id -> session_key
         self._interactive_cache_size = 64
+        # Card memory used to grey out spent buttons: card key -> (message_id, buttons).
+        self._approval_cards: dict[str, tuple] = {}   # approval_id -> (card msg, buttons)
+        self._confirm_cards: dict[str, tuple] = {}    # confirm_id  -> (card msg, buttons)
+        self._expiry_tasks: set = set()               # keep asyncio task refs alive
+        try:
+            self._card_expiry_s = max(60.0, float(os.environ.get("HAVEN_CARD_EXPIRY_S", "1830")))
+        except ValueError:
+            self._card_expiry_s = 1830.0
         self._load_persisted_state()
 
     @property
@@ -749,6 +757,45 @@ class HavenAdapter(BasePlatformAdapter):
         while len(table) > self._interactive_cache_size:
             table.pop(next(iter(table)))
 
+    def _bounded_card(self, table: dict, key: str, value) -> None:
+        """Same FIFO bound as _bounded_note; the value is a (message_id, buttons) pair."""
+        table[str(key)] = value
+        while len(table) > self._interactive_cache_size:
+            table.pop(next(iter(table)))
+
+    async def _disable_card_buttons(self, message_id: str, buttons: Optional[list]) -> None:
+        """Grey a spent card's buttons the way Discord dims them.
+
+        Haven renders ``disabled: true`` buttons at 50% opacity natively (botComponents.js
+        accepts the flag, the client emits the HTML attribute, the stylesheet dims it, and
+        webhookEdit.js documents 'a button greyed out' as the edit use case). With no
+        memory of the card's own parts, take the buttons off instead: never leave a dead
+        card wearing live buttons.
+        """
+        if not message_id:
+            return
+        if buttons:
+            rows = [{"type": 1, "components": [dict(b, disabled=True) for b in buttons]}]
+        else:
+            rows = []
+        try:
+            await self._request("PATCH", f"/api/webhooks/{self.token}/messages/{message_id}",
+                                body={"components": rows})
+        except Exception:
+            logger.debug("Haven: greying spent card buttons failed", exc_info=True)
+
+    def _schedule_card_expiry(self, key: str) -> None:
+        task = asyncio.create_task(self._expire_card_later(key))
+        self._expiry_tasks.add(task)
+        task.add_done_callback(self._expiry_tasks.discard)
+
+    async def _expire_card_later(self, key: str) -> None:
+        await asyncio.sleep(self._card_expiry_s)
+        entry = self._approval_cards.pop(key, None)
+        if entry and key in self._approval_taps:
+            # The gate window passed with nobody answering: dim the buttons.
+            await self._disable_card_buttons(entry[0], entry[1])
+
     async def _resolve_approval_click(self, interaction: dict) -> None:
         """A tap on an Approve/Deny button answers exactly the gate request that card
         showed (same ``appr:<approval_id>:<choice>`` grammar as Discord's cards)."""
@@ -764,6 +811,9 @@ class HavenAdapter(BasePlatformAdapter):
         actor = str(user.get("username") or user.get("id") or "") or None
         message_id = str(interaction.get("message_id") or "") or None
         if not session_key:
+            entry = self._approval_cards.pop(approval_id, None)
+            await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                             entry[1] if entry else None)
             await self._reply_notice(message_id,
                                      "That approval card is stale — run the command again if you still need it.")
             return
@@ -783,6 +833,9 @@ class HavenAdapter(BasePlatformAdapter):
             # timed out and the command was denied fail-closed. Never claim approval.
             logger.info("Haven: approval tap matched no waiter (approval_id=%s)", approval_id)
             confirm = "That approval has already been answered or expired — the command was not run."
+        entry = self._approval_cards.pop(approval_id, None)
+        await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                         entry[1] if entry else None)
         await self._reply_notice(message_id, confirm)
 
     async def _resolve_confirm_click(self, interaction: dict) -> None:
@@ -797,6 +850,9 @@ class HavenAdapter(BasePlatformAdapter):
         session_key = self._slash_confirm_state.pop(confirm_id, "")
         message_id = str(interaction.get("message_id") or "") or None
         if not session_key:
+            entry = self._confirm_cards.pop(confirm_id, None)
+            await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                             entry[1] if entry else None)
             await self._reply_notice(message_id, "That confirmation has expired.")
             return
         try:
@@ -805,6 +861,9 @@ class HavenAdapter(BasePlatformAdapter):
         except Exception:
             logger.warning("Haven: slash-confirm tap resolution failed", exc_info=True)
             return
+        entry = self._confirm_cards.pop(confirm_id, None)
+        await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                         entry[1] if entry else None)
         if result_text:
             await self._reply_notice(message_id, str(result_text))
 
@@ -928,6 +987,9 @@ class HavenAdapter(BasePlatformAdapter):
             self._bounded_note(self._approval_taps, approval_id, prompt.session_key)
         if prompt.request_id:
             self._bounded_note(self._approval_requests, approval_id, prompt.request_id)
+        if message_id:
+            self._bounded_card(self._approval_cards, approval_id, (message_id, buttons))
+            self._schedule_card_expiry(approval_id)
         return SendResult(success=True, message_id=message_id)
 
     async def send_slash_confirm(self, chat_id: str, title: str, message: str,
@@ -954,6 +1016,8 @@ class HavenAdapter(BasePlatformAdapter):
             self._save_persisted_state()
         if session_key and confirm_id:
             self._bounded_note(self._slash_confirm_state, confirm_id, session_key)
+            if message_id:
+                self._bounded_card(self._confirm_cards, confirm_id, (message_id, buttons))
         return SendResult(success=True, message_id=message_id)
 
     async def _send_attachment(self, chat_id: str, path: str, caption: str = "") -> SendResult:
