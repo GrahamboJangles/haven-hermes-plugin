@@ -330,6 +330,14 @@ class HavenAdapter(BasePlatformAdapter):
         # getattr(config, 'reply_to_mode', 'first')). "off" never anchors a chunk,
         # "first" (default) anchors only the first chunk, "all" anchors every chunk.
         self._reply_to_mode: str = getattr(config, "reply_to_mode", "first") or "first"
+        # Model-picker cards (send_model_picker): single-use dropdowns like ch: pickers,
+        # but a model switch can be contemplated longer than a reasoning toggle, so the
+        # TTL rides _card_expiry_s, not _choice_ttl_s.
+        self._model_picker_state: dict[str, dict] = {}
+        # Observed Haven user FK <-> username pairs (signed callbacks carry both shapes
+        # at different points). The authz alias hooks below read ONLY these real
+        # observations, never a widening guess.
+        self._user_id_map: dict[str, str] = {}
         self._load_persisted_state()
 
     @property
@@ -379,6 +387,7 @@ class HavenAdapter(BasePlatformAdapter):
             return self._fail("listener_failed", f"Haven callback listener could not bind {self.callback_bind}: {e}", retryable=False)
         if self.register_command:
             await self._register_command()
+        await self._register_skill_command()
         self._mark_connected()
         logger.info("Haven: connected to %s; callback listener on %s%s", self.base_url, self.callback_bind, self.callback_path)
         return True
@@ -401,6 +410,61 @@ class HavenAdapter(BasePlatformAdapter):
             await self._request("POST", f"/api/webhooks/{self.token}/commands", body=body)
         except Exception as e:
             logger.info("Haven: slash command registration skipped (%s)", str(e)[:120])
+
+    def _skill_command_entries(self) -> list[dict]:
+        """(name, description) rows for Haven's command registry, from the live skill
+        scan (hermes_cli/commands_platforms.discord_skill_commands_by_category: entries
+        are (name, description, cmd_key), names already clamped to 32 chars). Alphabetical
+        and deduped; the server slugs names the same way ([^a-z0-9], server.js:2925-2936)."""
+        from hermes_cli.commands_platforms import discord_skill_commands_by_category
+
+        reserved = {str(self.register_command or "").lower(), "skill"}
+        categories, uncategorized, _hidden = discord_skill_commands_by_category(
+            reserved_names=reserved)
+        entries = list(uncategorized)
+        for cat_skills in categories.values():
+            entries.extend(cat_skills)
+        seen: set = set()
+        rows: list[dict] = []
+        for name, desc, _key in entries:
+            name = str(name or "").lower()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            rows.append({"name": name[:32], "description": str(desc or "")[:100]})
+        return rows
+
+    async def _register_skill_command(self, entries: Optional[list] = None) -> None:
+        """Register ``/skill`` + one subcommand per skill so the Haven client's
+        autocomplete (/api/bot-commands, server.js:2982) reflects the real catalog.
+        Registry caps: 25 subcommands per command (server.js:2938), names [a-z0-9]
+        <=32, descriptions <=100 — all pre-applied by _skill_command_entries."""
+        if entries is None:
+            try:
+                entries = self._skill_command_entries()
+            except Exception as e:
+                logger.info("Haven: skill catalog scan skipped (%s)", str(e)[:120])
+                return
+        if not entries:
+            return
+        body = {"command": "skill", "description": "Run a Hermes skill by name",
+                "subcommands": entries[:25]}
+        try:
+            await self._request("POST", f"/api/webhooks/{self.token}/commands", body=body)
+        except Exception as e:
+            logger.info("Haven: skill command registration skipped (%s)", str(e)[:120])
+
+    async def refresh_skill_group(self) -> tuple[int, int]:
+        """Core gate: gateway/slash_commands.py:1339 (after reload_skills; adapters
+        without this hook are skipped). Rescan skills and re-POST /skill (INSERT OR
+        REPLACE server-side, so stale entries vanish). Returns (visible, hidden):
+        the tail past the 25-subcommand cap is hidden, not an error."""
+        entries = self._skill_command_entries()
+        await self._register_skill_command(entries)
+        visible, hidden = len(entries[:25]), max(0, len(entries) - 25)
+        logger.info("Haven: /skill registry refreshed: %d visible (%d hidden past the 25 cap)",
+                    visible, hidden)
+        return (visible, hidden)
 
     # ── REST ──────────────────────────────────────────────────────────────────
 
@@ -528,6 +592,48 @@ class HavenAdapter(BasePlatformAdapter):
         self._foreign_webhooks.setdefault(channel_code, set()).add(author.lower())
         self._save_persisted_state()
 
+    def _observe_user_id(self, user_fk: str, username: str) -> None:
+        """Remember a verified Haven FK <-> username pair seen on a signed callback.
+
+        Both directions land in the map: message turns run under the username identity
+        (seam fix) while registered slash turns still carry the numeric FK, and the
+        core allowlist hot-reload restores raw .env entries in either shape. Only real
+        observations are stored, so the authz alias hooks can never widen access."""
+        fk, uname = str(user_fk or "").strip(), str(username or "").strip()
+        if not fk.isdigit() or not uname or uname == fk:
+            return
+        if self._user_id_map.get(fk) == uname and self._user_id_map.get(uname) == fk:
+            return
+        self._user_id_map[fk] = uname
+        self._user_id_map[uname] = fk
+        self._save_persisted_state()
+
+    def resolved_allowlist_user_ids(self) -> set:
+        """Core gate: gateway/authz_mixin.py:733 (see _adapter_resolved_allowlist_ids).
+
+        Username-shaped HAVEN_ALLOWED_USERS entries resolve to the numeric FK ids the
+        adapter observed at callback time — registered slash turns still arrive with
+        author.id as the FK, so without this the username entries never match them.
+        Never a widening: only FKs actually paired with an allowlisted username."""
+        out: set = set()
+        for entry in self.allowed_users:
+            e = str(entry).strip()
+            mapped = self._user_id_map.get(e) or self._user_id_map.get(e.lower())
+            if mapped:
+                out.add(str(mapped))
+        return out
+
+    def allowlist_user_id_alias(self, entry: str) -> str:
+        """Core gate: gateway/authz_mixin.py:742 (_adapter_allowlist_aliases).
+
+        Reads an operator-written entry out to the other id shape: FK-shaped entries
+        match username-identity message turns, username-shaped entries pair with the
+        FK-identity slash turns. Unknown entries return '' (no alias) and '*' is never
+        in the map, so the wildcard grant stays raw exactly as the mixin documents."""
+        e = str(entry or "").strip()
+        mapped = self._user_id_map.get(e) or self._user_id_map.get(e.lower())
+        return str(mapped) if mapped else ""
+
     def _load_persisted_state(self) -> None:
         """P11-port: seed the deque + peer map from the shared state file (P12 lesson:
         inbound lookups key on the real channel_code, so store buckets keyed that way)."""
@@ -543,6 +649,12 @@ class HavenAdapter(BasePlatformAdapter):
             for key, authors in buckets.items():
                 self._foreign_webhooks.setdefault(str(key), set()).update(
                     str(a).lower() for a in (authors or []))
+        stored_map = data.get("user_id_map") or {}
+        if isinstance(stored_map, dict):
+            for key, value in stored_map.items():
+                key, value = str(key or ""), str(value or "")
+                if key and value:
+                    self._user_id_map.setdefault(key, value)
 
     def _save_persisted_state(self) -> None:
         """P11-port: atomic write (tmp + os.replace) so a crash never leaves half a
@@ -554,6 +666,7 @@ class HavenAdapter(BasePlatformAdapter):
                     str(k): sorted(str(a) for a in v)
                     for k, v in self._foreign_webhooks.items()
                 },
+                "user_id_map": {str(k): str(v) for k, v in self._user_id_map.items()},
             }
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".json.tmp")
@@ -650,6 +763,9 @@ class HavenAdapter(BasePlatformAdapter):
             # Human authors arrive with the Haven DB FK as author.id ("2") and the
             # real username alongside it; identity-keyed authz (allowlist/pairing)
             # only ever sees usernames, so normalize the FK to the verified username.
+            # Record the pair first: the alias hooks need FK<->username both ways,
+            # because registered slash turns still carry the numeric FK.
+            self._observe_user_id(user_id, username)
             user_id = username
         if not is_bot_post and not self._sender_allowed(user_id, channel_code, username):
             logger.warning("Haven: dropping message from unauthorized sender user=%s username=%s (add to HAVEN_ALLOWED_USERS)",
@@ -714,6 +830,10 @@ class HavenAdapter(BasePlatformAdapter):
         user_id = str(author.get("id") or "")
         username = str(author.get("username") or "") or user_id
         channel_id = str(payload.get("channelId") or "") or self.home_channel
+        if user_id.isdigit() and username and username != user_id:
+            # Registered slash turns carry the numeric FK; keep the pairing map warm so
+            # resolved_allowlist_user_ids can admit username-shaped entries for them.
+            self._observe_user_id(user_id, username)
         # Haven retries a failed callback once within seconds; collapse that window,
         # but keep a legit re-run of the same command minutes later.
         if self._dedup.is_duplicate(f"c:{channel_id}:{command}:{args}:{int(time.time() // 10)}"):
@@ -757,7 +877,8 @@ class HavenAdapter(BasePlatformAdapter):
         with the Discord/WhatsApp gateway adapters): ``cl:<clarify_id>`` clarify
         picks, ``appr:<approval_id>:<choice>`` exec-approval taps,
         ``sc:<choice>:<confirm_id>`` slash-confirm taps, ``ch:<picker_id>``
-        flat choice-picker picks, and ``up:<y|n>:<prompt_id>`` /update answer taps."""
+        flat choice-picker picks, ``mp:<picker_id>`` model-picker picks, and
+        ``up:<y|n>:<prompt_id>`` /update answer taps."""
         interaction = payload.get("interaction") or {}
         custom_id = str(interaction.get("custom_id") or "")
         if interaction.get("id") and self._dedup.is_duplicate(f"i:{interaction['id']}"):
@@ -773,6 +894,9 @@ class HavenAdapter(BasePlatformAdapter):
             return
         if custom_id.startswith("up:"):
             await self._resolve_update_answer(interaction)
+            return
+        if custom_id.startswith("mp:"):
+            await self._resolve_model_pick(interaction)
             return
         if not custom_id.startswith("cl:"):
             logger.debug("Haven: ignoring interaction %s", hash_for_log(custom_id))
@@ -1225,6 +1349,122 @@ class HavenAdapter(BasePlatformAdapter):
         if result_text:
             await self._reply_notice(message_id, result_text)
 
+    async def send_model_picker(self, chat_id: str, providers: list,
+                                current_model: str, current_provider: str,
+                                session_key: str, on_model_selected,
+                                metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Core gate: gateway/slash_commands_model.py:482, presence-gated at :537 via
+        ``getattr(type(adapter), "send_model_picker", None)``; providers come from
+        list_picker_providers (hermes_cli/model_switch_providers.py:1408) — rows carry
+        ``slug``/``models`` plus optional ``model_labels`` usage chips and ``plan_line``.
+
+        Discord's ModelPickerView is a two-step (provider dropdown -> model dropdown)
+        state machine with Back/Cancel buttons; Haven has no view runtime, so flatten
+        (provider, model) pairs into one dropdown on the ch: wire. Cap is the 25-option
+        dropdown limit — the tail is disclosed in the text, and a tap resolves via
+        ``on_model_selected(chat_id, model_id, provider_slug) -> str`` (core already
+        stamped prompt_authority inside that callback). success=False hands core the
+        text fallback, so never half-send.
+        """
+        pairs = []  # (slug, model, display, chip) in core's provider order
+        for row in (providers or []):
+            if not isinstance(row, dict):
+                continue
+            slug = str(row.get("slug") or "")
+            display = str(row.get("name") or slug)
+            labels = row.get("model_labels") or {}
+            for model in row.get("models") or []:
+                model = str(model or "")
+                if model:
+                    pairs.append((slug, model, display, str(labels.get(model) or "")))
+        if not pairs:
+            return SendResult(success=False, error="model picker given no providers")
+        hidden = max(0, len(pairs) - 25)
+        pairs = pairs[:25]  # dropdown option cap (botComponents.js)
+        picker_id = uuid.uuid4().hex[:12]
+        options = []
+        for i, (slug, model, display, chip) in enumerate(pairs):
+            label = f"{display} / {model}" + (f" ({chip})" if chip else "")
+            if len(label) > 100:  # optionText:100 server cap
+                label = label[:99] + "…"
+            option = {"label": label, "value": str(i)}
+            if slug == current_provider and model == current_model:
+                option["description"] = "current"
+            options.append(option)
+        lines = ["Switch model — pick one:"]
+        for row in (providers or []):
+            if isinstance(row, dict) and row.get("plan_line"):
+                lines.append(str(row["plan_line"]))
+        if hidden:
+            lines.append(f"({hidden} more models sit past the 25-option cap — "
+                         "ask for one in plain words instead.)")
+        text = chr(10).join(lines)[:4000]
+        dropdown = {"type": 3, "custom_id": f"mp:{picker_id}"[:100],
+                    "placeholder": "Select a model", "options": options,
+                    "min_values": 1, "max_values": 1}
+        body = {"content": text, "components": [{"type": 1, "components": [dropdown]}]}
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}", body=body)
+        except Exception as e:
+            logger.info("Haven: model-picker components refused (%s); deferring to text",
+                        str(e)[:120])
+            return SendResult(success=False, error=str(e)[:200])
+        message_id = str(result.get("message_id") or "") or None
+        if message_id:
+            self._sent_ids.append(message_id)
+            self._save_persisted_state()
+        self._bounded_card(self._model_picker_state, picker_id,
+                          {"callback": on_model_selected, "pairs": pairs,
+                           "chat_id": chat_id, "card": (message_id, dropdown)})
+        task = asyncio.create_task(self._expire_model_picker_later(picker_id))
+        self._expiry_tasks.add(task)
+        task.add_done_callback(self._expiry_tasks.discard)
+        return SendResult(success=True, message_id=message_id)
+
+    async def _expire_model_picker_later(self, picker_id: str) -> None:
+        # Longer window than ch: pickers: choosing a model is worth mulling over.
+        await asyncio.sleep(self._card_expiry_s)
+        entry = self._model_picker_state.pop(picker_id, None)
+        if entry:
+            await self._disable_card_buttons(entry["card"][0], None)
+
+    async def _resolve_model_pick(self, interaction: dict) -> None:
+        """A tap on the model-picker dropdown (``mp:<picker_id>``): option values are
+        indexes into the flattened (provider, model) pairs; the pop is the single-use
+        guard, second tap takes the expired path (same choreography as ch:)."""
+        parts = str(interaction.get("custom_id") or "").split(":")
+        if len(parts) != 2:
+            return
+        picker_id = parts[1]
+        message_id = str(interaction.get("message_id") or "") or None
+        entry = self._model_picker_state.pop(picker_id, None)
+        if not entry:
+            await self._disable_card_buttons(message_id, None)
+            await self._reply_notice(message_id, "That model picker has expired.")
+            return
+        pairs = entry["pairs"]
+        values = interaction.get("values") or []
+        result_text = ""
+        try:
+            picks = [str(v) for v in values if str(v).isdigit()
+                     and 0 <= int(v) < len(pairs)]
+            if len(picks) != 1:
+                result_text = ("Please pick exactly one model — nothing was changed. "
+                               "Ask for the switch in plain words if the picker misbehaved.")
+            else:
+                slug, model, _display, _chip = pairs[int(picks[0])]
+                callback = entry["callback"]
+                out = callback(str(entry["chat_id"]), model, slug)
+                if asyncio.iscoroutine(out):
+                    out = await out
+                result_text = str(out or "")
+        except Exception:
+            logger.warning("Haven: model-pick resolution failed", exc_info=True)
+            result_text = "That model pick hit an error — ask for the switch in plain words."
+        await self._disable_card_buttons(message_id or (entry["card"][0]), None)
+        if result_text:
+            await self._reply_notice(message_id, result_text)
+
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -1489,6 +1729,32 @@ class HavenAdapter(BasePlatformAdapter):
             logger.debug("Haven: delete_message failed (%s): %s", mid, str(e)[:120])
             return False
         return bool(result.get("success", True))
+
+    async def create_handoff_thread(self, parent_chat_id: str,
+                                    name: str) -> Optional[str]:
+        """Core gate contract: base.py returns None (callers at run_startup.py:1818 /
+        slash_commands_session.py:1532 then say "branch in place"); Discord seeds a real
+        thread and hands back its id.
+
+        Haven threads are plain top-level posts whose replies carry thread_id = root
+        message id, so the handoff thread IS the seed post: post the seed line top-level
+        and return its message_id — core's later sends then carry thread_id and land
+        inside it (webhook route consumes thread_id; _standalone_send mirrors it).
+        """
+        seed = f"Hermes handoff thread: {str(name or 'session')}"[:4000]
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}",
+                                         body={"content": seed})
+        except Exception as e:
+            logger.info("Haven: handoff thread seed refused (%s); core will branch in place",
+                        str(e)[:120])
+            return None
+        message_id = str(result.get("message_id") or "") or None
+        if not message_id:
+            return None
+        self._sent_ids.append(message_id)
+        self._save_persisted_state()  # thread replies must read as addressed to us
+        return message_id
 
     def _split_message(self, content: str, chat_id: str) -> list[str]:
         limit = min(self.max_message_length, self.max_message_length_for_chat(chat_id))
