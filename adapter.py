@@ -117,6 +117,29 @@ def _degenerate_content(content: Any) -> bool:
     return not _TAG_SCAFFOLD_RE.sub("", text).strip()
 
 
+def _flatten_clarify_choices(choices: Optional[list]) -> list[str]:
+    """Discord parity (discord/adapter.py:5527 _flatten_choice): LLMs emit dict choices
+    (``[{"description": ...}]``); unwrap the first non-blank label/description/text/title
+    ('name'/'value' excluded: component-shaped fields would leak raw enum values), drop
+    empties, and cap at 24 — the 'Other' option keeps the dropdown within Haven's
+    botComponents.js options limit (25)."""
+    def _one(c):
+        if c is None:
+            return ""
+        if isinstance(c, str):
+            return c.strip()
+        if isinstance(c, dict):
+            for key in ("label", "description", "text", "title"):
+                v = c.get(key)
+                if isinstance(v, str) and v.strip():
+                    return v.strip()
+            return ""
+        if isinstance(c, (list, tuple)):
+            return " ".join(_one(x) for x in c).strip()
+        return str(c).strip()
+    return [s for s in (_one(c) for c in (choices or [])) if s][:24]
+
+
 _ENV_SPEC = (
     ("HAVEN_TOKEN", "token", None),
     ("HAVEN_BASE_URL", "base_url", None),
@@ -226,6 +249,13 @@ class HavenAdapter(BasePlatformAdapter):
     # is 4000 and components ride alongside the text.
     _EA_CARD_CAP = 3600
 
+    # Long-reply file handoff (#152012; Discord/Telegram parity): a reply needing more
+    # messages than this goes out as one .md upload via stream_consumer_ceiling, which
+    # then deletes the sealed heads/preview through our delete_message. Qualification
+    # needs this cap plus reply_message_count and a native send_document whose signature
+    # carries the handoff's kwargs (file_name/reply_to/metadata) — all present below.
+    MAX_SPLIT_MESSAGES = 8
+
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("haven"))
         extra = getattr(config, "extra", {}) or {}
@@ -281,6 +311,25 @@ class HavenAdapter(BasePlatformAdapter):
         self._approval_taps: dict[str, str] = {}       # approval_id -> session_key
         self._slash_confirm_state: dict[str, str] = {}  # confirm_id -> session_key
         self._interactive_cache_size = 64
+        # Card memory used to grey out spent buttons: card key -> (message_id, buttons).
+        self._approval_cards: dict[str, tuple] = {}   # approval_id -> (card msg, buttons)
+        self._confirm_cards: dict[str, tuple] = {}    # confirm_id  -> (card msg, buttons)
+        self._choice_state: dict[str, dict] = {}      # picker_id  -> pending flat-picker entry
+        self._choice_ttl_s = 120.0                    # Discord ChoicePickerView timeout parity
+        # /update Yes/No card (Telegram parity: one live prompt at a time; id None = never
+        # sent, "" = answered so no card answers again until the next prompt lands).
+        self._update_prompt_id: Optional[str] = None
+        self._update_card: Optional[tuple] = None     # (card msg, buttons) for dimming
+        self._expiry_tasks: set = set()               # keep asyncio task refs alive
+        try:
+            self._card_expiry_s = max(60.0, float(os.environ.get("HAVEN_CARD_EXPIRY_S", "1830")))
+        except ValueError:
+            self._card_expiry_s = 1830.0
+        # Reply threading mode — the gateway's per-platform `reply_to_mode` knob
+        # (gateway/config.py types it for every platform; Discord/Telegram read it via
+        # getattr(config, 'reply_to_mode', 'first')). "off" never anchors a chunk,
+        # "first" (default) anchors only the first chunk, "all" anchors every chunk.
+        self._reply_to_mode: str = getattr(config, "reply_to_mode", "first") or "first"
         self._load_persisted_state()
 
     @property
@@ -706,8 +755,9 @@ class HavenAdapter(BasePlatformAdapter):
     async def _handle_interaction(self, payload: dict) -> None:
         """Button/dropdown clicks on our own messages. Custom-id grammar (shared
         with the Discord/WhatsApp gateway adapters): ``cl:<clarify_id>`` clarify
-        picks, ``appr:<approval_id>:<choice>`` exec-approval taps, and
-        ``sc:<choice>:<confirm_id>`` slash-confirm taps."""
+        picks, ``appr:<approval_id>:<choice>`` exec-approval taps,
+        ``sc:<choice>:<confirm_id>`` slash-confirm taps, ``ch:<picker_id>``
+        flat choice-picker picks, and ``up:<y|n>:<prompt_id>`` /update answer taps."""
         interaction = payload.get("interaction") or {}
         custom_id = str(interaction.get("custom_id") or "")
         if interaction.get("id") and self._dedup.is_duplicate(f"i:{interaction['id']}"):
@@ -718,6 +768,12 @@ class HavenAdapter(BasePlatformAdapter):
         if custom_id.startswith("sc:"):
             await self._resolve_confirm_click(interaction)
             return
+        if custom_id.startswith("ch:"):
+            await self._resolve_choice_pick(interaction)
+            return
+        if custom_id.startswith("up:"):
+            await self._resolve_update_answer(interaction)
+            return
         if not custom_id.startswith("cl:"):
             logger.debug("Haven: ignoring interaction %s", hash_for_log(custom_id))
             return
@@ -727,7 +783,10 @@ class HavenAdapter(BasePlatformAdapter):
         try:
             from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
             pending = get_pending(clarify_id)
-            labels = [str(c) for c in (getattr(pending, "choices", None) or [])] if pending else []
+            # Index alignment with send_clarify: the gateway stores choices RAW
+            # (clarify_gateway.py _ClarifyEntry keeps list(choices) verbatim), so the
+            # resolver must flatten them identically to the dropdown labels sent.
+            labels = _flatten_clarify_choices(getattr(pending, "choices", None)) if pending else []
             if values:  # dropdown pick
                 picks = [str(v) for v in values]
                 if picks == ["__other__"]:
@@ -749,6 +808,45 @@ class HavenAdapter(BasePlatformAdapter):
         while len(table) > self._interactive_cache_size:
             table.pop(next(iter(table)))
 
+    def _bounded_card(self, table: dict, key: str, value) -> None:
+        """Same FIFO bound as _bounded_note; the value is a (message_id, buttons) pair."""
+        table[str(key)] = value
+        while len(table) > self._interactive_cache_size:
+            table.pop(next(iter(table)))
+
+    async def _disable_card_buttons(self, message_id: str, buttons: Optional[list]) -> None:
+        """Grey a spent card's buttons the way Discord dims them.
+
+        Haven renders ``disabled: true`` buttons at 50% opacity natively (botComponents.js
+        accepts the flag, the client emits the HTML attribute, the stylesheet dims it, and
+        webhookEdit.js documents 'a button greyed out' as the edit use case). With no
+        memory of the card's own parts, take the buttons off instead: never leave a dead
+        card wearing live buttons.
+        """
+        if not message_id:
+            return
+        if buttons:
+            rows = [{"type": 1, "components": [dict(b, disabled=True) for b in buttons]}]
+        else:
+            rows = []
+        try:
+            await self._request("PATCH", f"/api/webhooks/{self.token}/messages/{message_id}",
+                                body={"components": rows})
+        except Exception:
+            logger.debug("Haven: greying spent card buttons failed", exc_info=True)
+
+    def _schedule_card_expiry(self, key: str) -> None:
+        task = asyncio.create_task(self._expire_card_later(key))
+        self._expiry_tasks.add(task)
+        task.add_done_callback(self._expiry_tasks.discard)
+
+    async def _expire_card_later(self, key: str) -> None:
+        await asyncio.sleep(self._card_expiry_s)
+        entry = self._approval_cards.pop(key, None)
+        if entry and key in self._approval_taps:
+            # The gate window passed with nobody answering: dim the buttons.
+            await self._disable_card_buttons(entry[0], entry[1])
+
     async def _resolve_approval_click(self, interaction: dict) -> None:
         """A tap on an Approve/Deny button answers exactly the gate request that card
         showed (same ``appr:<approval_id>:<choice>`` grammar as Discord's cards)."""
@@ -764,6 +862,9 @@ class HavenAdapter(BasePlatformAdapter):
         actor = str(user.get("username") or user.get("id") or "") or None
         message_id = str(interaction.get("message_id") or "") or None
         if not session_key:
+            entry = self._approval_cards.pop(approval_id, None)
+            await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                             entry[1] if entry else None)
             await self._reply_notice(message_id,
                                      "That approval card is stale — run the command again if you still need it.")
             return
@@ -783,6 +884,9 @@ class HavenAdapter(BasePlatformAdapter):
             # timed out and the command was denied fail-closed. Never claim approval.
             logger.info("Haven: approval tap matched no waiter (approval_id=%s)", approval_id)
             confirm = "That approval has already been answered or expired — the command was not run."
+        entry = self._approval_cards.pop(approval_id, None)
+        await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                         entry[1] if entry else None)
         await self._reply_notice(message_id, confirm)
 
     async def _resolve_confirm_click(self, interaction: dict) -> None:
@@ -797,6 +901,9 @@ class HavenAdapter(BasePlatformAdapter):
         session_key = self._slash_confirm_state.pop(confirm_id, "")
         message_id = str(interaction.get("message_id") or "") or None
         if not session_key:
+            entry = self._confirm_cards.pop(confirm_id, None)
+            await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                             entry[1] if entry else None)
             await self._reply_notice(message_id, "That confirmation has expired.")
             return
         try:
@@ -805,6 +912,9 @@ class HavenAdapter(BasePlatformAdapter):
         except Exception:
             logger.warning("Haven: slash-confirm tap resolution failed", exc_info=True)
             return
+        entry = self._confirm_cards.pop(confirm_id, None)
+        await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
+                                         entry[1] if entry else None)
         if result_text:
             await self._reply_notice(message_id, str(result_text))
 
@@ -844,7 +954,8 @@ class HavenAdapter(BasePlatformAdapter):
         last_id = None
         for index, chunk in enumerate(self._split_message(content, chat_id)):
             body: dict[str, Any] = {"content": chunk}
-            if reply_to and index == 0:
+            if reply_to and self._reply_to_mode != "off" and (
+                    self._reply_to_mode == "all" or index == 0):
                 body["reply_to"] = str(reply_to)
             try:
                 result = await self._request("POST", f"/api/webhooks/{self.token}", body=body, tries=2)
@@ -862,6 +973,12 @@ class HavenAdapter(BasePlatformAdapter):
 
     async def send_clarify(self, chat_id: str, question: str, choices: Optional[list], clarify_id: str,
                            session_key: str, metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        # Discord parity: unwrap dict-shaped LLM choices ('Other' slot keeps the dropdown
+        # inside Haven's botComponents.js options limit 25) and mirror the label-clipping
+        # lesson #78115: a clipped dropdown label is unreadable, so when any choice is
+        # long the numbered full text rides the content too (option label cap is
+        # botComponents.js optionText:100, enforced server-side: over-long labels 400).
+        choices = _flatten_clarify_choices(choices)
         if not choices or len(choices) > 24:
             return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
         multi = False
@@ -870,7 +987,8 @@ class HavenAdapter(BasePlatformAdapter):
             multi = bool(getattr(get_pending(clarify_id), "multi_select", False))
         except Exception:
             multi = False
-        options = [{"label": str(choice), "value": str(index)} for index, choice in enumerate(choices)]
+        options = [{"label": c if len(c) <= 100 else f"{c[:99]}…", "value": str(index)}
+                   for index, c in enumerate(choices)]
         options.append({"label": "Other", "value": "__other__"})
         dropdown: dict[str, Any] = {
             "type": 3, "custom_id": f"cl:{clarify_id}",
@@ -879,7 +997,11 @@ class HavenAdapter(BasePlatformAdapter):
         }
         if not multi:
             dropdown["max_values"] = 1
-        body = {"content": question, "components": [{"type": 1, "components": [dropdown]}]}
+        content = question
+        if any(len(c) > 40 for c in choices):
+            numbered = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(choices))[:1500]
+            content = f"{question}\n\n{numbered}"
+        body = {"content": content, "components": [{"type": 1, "components": [dropdown]}]}
         try:
             result = await self._request("POST", f"/api/webhooks/{self.token}", body=body)
         except Exception as e:
@@ -908,6 +1030,44 @@ class HavenAdapter(BasePlatformAdapter):
                 "label": label[:80],
                 "custom_id": f"appr:{approval_id}:{choice}"[:100],
             })
+        # Discord parity (_observe_exec_approval_settle, Discord adapter.py:5459):
+        # observe the gate request BEFORE the card ships, so a request that settles
+        # while the card is in flight — text /approve landing first, a withdrawal,
+        # a timeout — retires THIS card's buttons instead of leaving live buttons
+        # on a dead request waiting for the expiry timer. A False from
+        # observe_gateway_settle means the request already ended: dim on arrival.
+        _loop = asyncio.get_running_loop()
+        _card_ref: dict[str, Any] = {}
+        _pending_retire: list[str] = []
+
+        def _retire_card(reason) -> None:
+            # Fires from the gate's hook, possibly off our loop: schedule threadsafe.
+            def _apply():
+                if not _card_ref:
+                    _pending_retire.append(str(reason or "gone"))
+                    return
+                _approval_dim_now(approval_id, _card_ref["message_id"],
+                                  _card_ref["buttons"])
+            try:
+                _loop.call_soon_threadsafe(_apply)
+            except Exception:
+                logger.debug("Haven: approval retire scheduling failed", exc_info=True)
+
+        def _approval_dim_now(key: str, mid: str, btns) -> None:
+            self._approval_cards.pop(key, None)
+            task = asyncio.create_task(self._disable_card_buttons(mid, btns))
+            self._expiry_tasks.add(task)
+            task.add_done_callback(self._expiry_tasks.discard)
+
+        if prompt.session_key and prompt.request_id:
+            try:
+                from approval.gate import observe_gateway_settle
+                if not observe_gateway_settle(prompt.session_key, prompt.request_id,
+                                              _retire_card):
+                    _pending_retire.append("gone")  # settled already: dead-on-arrival
+            except Exception:
+                logger.debug("Haven: approval settle observer unavailable", exc_info=True)
+
         body: dict[str, Any] = {"content": prompt.text,
                                 "components": [{"type": 1, "components": buttons}]}
         reply_to = str((prompt.metadata or {}).get("reply_to") or "") or None
@@ -928,6 +1088,14 @@ class HavenAdapter(BasePlatformAdapter):
             self._bounded_note(self._approval_taps, approval_id, prompt.session_key)
         if prompt.request_id:
             self._bounded_note(self._approval_requests, approval_id, prompt.request_id)
+        if message_id:
+            self._bounded_card(self._approval_cards, approval_id, (message_id, buttons))
+            self._schedule_card_expiry(approval_id)
+            _card_ref.update({"message_id": message_id, "buttons": buttons})
+            if _pending_retire:
+                # The request ended before/while the card shipped: dim on arrival
+                # instead of posting live buttons for a dead gate request.
+                _approval_dim_now(approval_id, message_id, buttons)
         return SendResult(success=True, message_id=message_id)
 
     async def send_slash_confirm(self, chat_id: str, title: str, message: str,
@@ -954,18 +1122,237 @@ class HavenAdapter(BasePlatformAdapter):
             self._save_persisted_state()
         if session_key and confirm_id:
             self._bounded_note(self._slash_confirm_state, confirm_id, session_key)
+            if message_id:
+                self._bounded_card(self._confirm_cards, confirm_id, (message_id, buttons))
         return SendResult(success=True, message_id=message_id)
 
-    async def _send_attachment(self, chat_id: str, path: str, caption: str = "") -> SendResult:
+    async def send_choice_picker(self, chat_id: str, title: str, choices: list,
+                                 session_key: str, on_choice_selected,
+                                 metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Flat pickers (/reasoning, /fast, usage-limit switch offers) as a one-row-per-
+        choice dropdown, the Discord ChoicePickerView's non-interactive twin.
+
+        Presence gate: ``gateway/slash_commands_model.py:980 _try_send_choice_picker``
+        only calls this when the adapter class defines it, and counts delivery as done
+        only when ``result.success`` is True — a False here hands core a clean text
+        fallback, so never half-send. Contract: choices items carry ``value``/``label``/
+        ``is_current``; ``on_choice_selected(chat_id, value) -> str`` is awaited with the
+        chosen value, and core already stamped ``prompt_authority`` on it — authority
+        lives inside the callback, no extra gating belongs here (same as cl:/sc: taps).
+        """
+        picked = [c for c in (choices or [])
+                  if isinstance(c, dict) and str(c.get("value") or "")]
+        picked = picked[:25]  # Discord select max-options cap
+        if not picked:
+            return SendResult(success=False, error="choice picker given no choices")
+        picker_id = uuid.uuid4().hex[:12]
+        lines = [line for line in str(title or "Choose one").splitlines() if line.strip()]
+        if not lines:
+            lines = ["Choose one"]
+        text = (lines[0] + ("\n\n" + "\n".join(lines[1:]) if len(lines) > 1 else ""))[:4000]
+        options = []
+        for i, choice in enumerate(picked):
+            label = str(choice.get("label") or choice.get("value"))
+            if len(label) > 100:  # optionText:100 server cap (botComponents.js)
+                label = label[:99] + "…"
+            option = {"label": label, "value": str(i)}
+            if choice.get("is_current"):
+                option["description"] = "current"
+            options.append(option)
+        dropdown = {"type": 3, "custom_id": f"ch:{picker_id}"[:100],
+                    "placeholder": "Select one", "options": options,
+                    "min_values": 1, "max_values": 1}
+        body = {"content": text, "components": [{"type": 1, "components": [dropdown]}]}
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}", body=body)
+        except Exception as e:
+            # No card posted: report failure, core's text fallback says it all.
+            logger.info("Haven: choice-picker components refused (%s); deferring to text",
+                        str(e)[:120])
+            return SendResult(success=False, error=str(e)[:200])
+        message_id = str(result.get("message_id") or "") or None
+        if message_id:
+            self._sent_ids.append(message_id)
+            self._save_persisted_state()
+        self._bounded_card(self._choice_state, picker_id,
+                          {"callback": on_choice_selected, "choices": picked,
+                           "chat_id": chat_id, "card": (message_id, dropdown)})
+        task = asyncio.create_task(self._expire_choice_later(picker_id))
+        self._expiry_tasks.add(task)
+        task.add_done_callback(self._expiry_tasks.discard)
+        return SendResult(success=True, message_id=message_id)
+
+    async def _expire_choice_later(self, picker_id: str) -> None:
+        await asyncio.sleep(self._choice_ttl_s)
+        entry = self._choice_state.pop(picker_id, None)
+        if entry:
+            # Time passed with nobody picking: the text stays, the dropdown goes
+            # (a dead option list is worse than no option list).
+            await self._disable_card_buttons(entry["card"][0], None)
+
+    async def _resolve_choice_pick(self, interaction: dict) -> None:
+        """A tap on the choice-picker dropdown (``ch:<picker_id>``): option values are
+        option indexes; the pop is the single-use guard (second tap = stale path)."""
+        parts = str(interaction.get("custom_id") or "").split(":")
+        if len(parts) != 2:
+            return
+        picker_id = parts[1]
+        message_id = str(interaction.get("message_id") or "") or None
+        entry = self._choice_state.pop(picker_id, None)
+        if not entry:
+            await self._disable_card_buttons(message_id, None)
+            await self._reply_notice(message_id, "That choice picker has expired.")
+            return
+        values = interaction.get("values") or []
+        result_text = ""
+        try:
+            picks = [str(v) for v in values if str(v).isdigit()
+                     and 0 <= int(v) < len(entry["choices"])]
+            if len(picks) != 1:
+                result_text = ("Please pick exactly one option — nothing was changed. "
+                               "Ask for it in plain words if the picker misbehaved.")
+            else:
+                value = str(entry["choices"][int(picks[0])].get("value"))
+                callback = entry["callback"]
+                out = callback(str(entry["chat_id"]), value)
+                if asyncio.iscoroutine(out):
+                    out = await out
+                result_text = str(out or "")
+        except Exception:
+            logger.warning("Haven: choice-pick resolution failed", exc_info=True)
+            result_text = "That choice hit an error — ask for it in plain words."
+        await self._disable_card_buttons(message_id or (entry["card"][0]), None)
+        if result_text:
+            await self._reply_notice(message_id, result_text)
+
+    async def send_update_prompt(
+        self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
+        metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """Yes/No card for the ``/update`` watcher when ``hermes update --gateway`` needs input.
+
+        Presence gate: ``gateway/run_notifications_update.py:246 _forward_update_prompt``
+        calls this whenever the adapter class defines it and then sets sent_buttons=True
+        WITHOUT checking the result — unlike the pickers, core never falls back to text
+        here, so a refused card POST must post its own text twin or the prompt would be
+        stranded. Answers come back through either lane: a button tap resolves via
+        _resolve_update_answer (``up:<y|n>:<prompt_id>``), a typed y/n is consumed by the
+        inbound runner's _hm_write_update_response — both land in HERMES_HOME/.update_response.
+        """
+        prompt_text = str(prompt or "").strip()
+        if not prompt_text:
+            return SendResult(success=False, error="update prompt given no text")
+        default_hint = f" (default: {default})" if default else ""
+        head = "☤ **Update Needs Your Input**"
+        body_text = f"{head}\n\n{prompt_text}{default_hint}"
+        if sum(2 if ord(ch) > 0xFFFF else 1 for ch in body_text) > 4000:
+            # Discord counts content in UTF-16 units: slice in units, not codepoints
+            # (a codepoint slice of astral text would still overrun the 4000 cap).
+            body_text = body_text.encode("utf-16-le")[:7800].decode("utf-16-le", errors="ignore") + "…"
+        prompt_id = uuid.uuid4().hex[:12]
+        buttons = [
+            {"type": 2, "style": 3, "label": "Yes", "custom_id": f"up:y:{prompt_id}"[:100]},
+            {"type": 2, "style": 4, "label": "No", "custom_id": f"up:n:{prompt_id}"[:100]},
+        ]
+        body = {"content": body_text, "components": [{"type": 1, "components": buttons}]}
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}", body=body)
+        except Exception as e:
+            # Card refused: core already marked the prompt 'button-delivered', so a
+            # silent False would strand it — post the plain-text twin ourselves; the
+            # inbound typed-y/n lane answers it exactly like the card lane.
+            logger.info("Haven: update-prompt card refused (%s); text twin posted", str(e)[:120])
+            plain = f"☤ Update needs your input\n\n{prompt_text}{default_hint}\n\nReply y (yes) or n (no)."
+            return await self.send(chat_id=chat_id, content=plain[:3900], metadata=metadata)
+        message_id = str(result.get("message_id") or "") or None
+        if message_id:
+            self._sent_ids.append(message_id)
+            self._save_persisted_state()
+        self._update_prompt_id = prompt_id
+        self._update_card = (message_id, buttons) if message_id else None
+        logger.info("Haven: /update prompt card posted (session %s)", session_key or "-")
+        return SendResult(success=True, message_id=message_id)
+
+    async def _resolve_update_answer(self, interaction: dict) -> None:
+        """A tap on the /update card's Yes/No button (``up:<y|n>:<prompt_id>``): the answer
+        is written atomically to HERMES_HOME/.update_response for the detached update
+        process to pick up (Telegram _handle_update_prompt_callback parity). The
+        id-match check is the single-use guard: a card from an earlier /update, or one
+        left over from before a restart, answers nothing."""
+        parts = str(interaction.get("custom_id") or "").split(":")
+        if len(parts) != 3 or parts[1] not in ("y", "n"):
+            return
+        answer, card_id = parts[1], parts[2]
+        message_id = str(interaction.get("message_id") or "") or None
+        current = getattr(self, "_update_prompt_id", None)
+        if current is not None and (not current or card_id != current):
+            entry = self._update_card
+            await self._disable_card_buttons(message_id or (entry[0] if entry else ""), None)
+            await self._reply_notice(
+                message_id, "That update prompt was already answered or is stale — run /update again if you still need it.")
+            return
+        user = interaction.get("user") or {}
+        actor = str(user.get("username") or user.get("id") or "") or None
+        if actor:
+            try:
+                from gateway.approval_actor import refusal_text as _refusal_text, update_prompt_refusal
+                requester = update_prompt_refusal(actor, extra=self.config.extra)
+            except Exception:
+                requester = None
+            if requester:
+                await self._reply_notice(message_id,
+                                         _refusal_text(requester)[:300] if requester else "")
+                return
+        try:  # the answer reaches the updater first: a failed write leaves the card answerable
+            from hermes_constants import get_hermes_home
+            response_path = get_hermes_home() / ".update_response"
+            tmp = response_path.with_suffix(".tmp")
+            tmp.write_text(answer, encoding="utf-8")
+            tmp.replace(response_path)
+        except Exception as exc:
+            logger.error("Haven: update-response write failed: %s", exc)
+            return
+        self._update_prompt_id = ""  # answered: no card answers again until the next prompt
+        word = "yes" if answer == "y" else "no"
+        entry = self._update_card
+        self._update_card = None
+        await self._disable_card_buttons(message_id or (entry[0] if entry else ""), None)
+        await self._reply_notice(message_id, f"Update answer sent: {word}")
+
+    async def _send_attachment(self, chat_id: str, path: str, caption: str = "", *,
+                               file_name: Optional[str] = None,
+                               reply_to: Optional[str] = None,
+                               metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        # kwargs widened for stream_consumer_ceiling's handoff call site
+        # (send_reply_as_file passes caption=None, file_name, reply_to, metadata) —
+        # same grammar Telegram's send_reply_document accepts.
+        caption = caption or ""
+        # Caption wire-fit vs Haven's own content cap: the core chokepoint
+        # _media_caption_split (gateway/outbound/senders.py:24) allows captions up to
+        # _DEFAULT_CAPTION_LIMIT=4096 codepoints, but the webhook route rejects over-long
+        # content even with files (server.js:1754: content.length > 4000 -> 400
+        # 'Content max 4000 chars'; JS .length counts UTF-16 units, so a surrogate pair
+        # counts 2). The 4001-4096 band would 400 and drop the file. Mirror core's own
+        # fallback for "text does not fit a caption": deliver the caption as text first
+        # (send() chunks at 2400 and honors reply_to), upload the file caption-less.
+        if caption and sum(2 if ord(ch) > 0xFFFF else 1 for ch in caption) > 4000:
+            text_res = await self.send(chat_id=chat_id, content=caption,
+                                       reply_to=reply_to, metadata=metadata)
+            if not text_res.success:
+                return text_res
+            caption = ""
         from pathlib import Path
 
         file_path = Path(path)
         if not file_path.exists():
             return SendResult(success=False, error=f"attachment not found: {file_path.name}")
-        payload = {"content": caption} if caption else {}
+        payload: dict[str, Any] = {}
+        if caption:
+            payload["content"] = caption
+        if reply_to:
+            payload["reply_to"] = str(reply_to)
         multipart = {
             "payload_json": (None, json.dumps(payload), "application/json"),
-            "files[0]": (file_path.name, file_path.read_bytes(), "application/octet-stream"),
+            "files[0]": (file_name or file_path.name, file_path.read_bytes(), "application/octet-stream"),
         }
         try:
             result = await self._request("POST", f"/api/webhooks/{self.token}", body=None, multipart=multipart)
@@ -973,20 +1360,135 @@ class HavenAdapter(BasePlatformAdapter):
             return SendResult(success=False, error=f"Haven attachment send failed: {e}")
         return SendResult(success=True, message_id=str(result.get("message_id") or "") or None)
 
-    async def send_image_file(self, chat_id: str, path: str, caption: str = "") -> SendResult:
-        return await self._send_attachment(chat_id, path, caption)
+    async def send_image_file(self, chat_id: str, image_path: str, caption: str = "", *,
+                              file_name: Optional[str] = None,
+                              reply_to: Optional[str] = None,
+                              metadata: Optional[dict[str, Any]] = None,
+                              **kwargs) -> SendResult:
+        # Param name follows BasePlatformAdapter.send_image_file(image_path=...): cron
+        # (scheduler_delivery_media) and gateway routes call with the base kw grammar, so
+        # a 'path' name TypeErrors on every cron image send; **kwargs swallows extras.
+        return await self._send_attachment(chat_id, image_path, caption,
+                                           file_name=file_name, reply_to=reply_to,
+                                           metadata=metadata)
 
-    async def send_document(self, chat_id: str, path: str, caption: str = "") -> SendResult:
-        return await self._send_attachment(chat_id, path, caption)
+    async def send_document(self, chat_id: str, file_path: str, caption: str = "", *,
+                            file_name: Optional[str] = None,
+                            reply_to: Optional[str] = None,
+                            metadata: Optional[dict[str, Any]] = None,
+                            **kwargs) -> SendResult:
+        return await self._send_attachment(chat_id, file_path, caption,
+                                           file_name=file_name, reply_to=reply_to,
+                                           metadata=metadata)
+
+    async def send_video(self, chat_id: str, video_path: str, caption: str = "", *,
+                         file_name: Optional[str] = None,
+                         reply_to: Optional[str] = None,
+                         metadata: Optional[dict[str, Any]] = None,
+                         **kwargs) -> SendResult:
+        # Haven's webhook file route serves any file type, so override the base
+        # fallback-notice stubs for native video/voice delivery (parity with
+        # platforms that implement send_video/send_voice).
+        return await self._send_attachment(chat_id, video_path, caption,
+                                           file_name=file_name, reply_to=reply_to,
+                                           metadata=metadata)
+
+    async def send_voice(self, chat_id: str, audio_path: str, caption: str = "", *,
+                         file_name: Optional[str] = None,
+                         reply_to: Optional[str] = None,
+                         metadata: Optional[dict[str, Any]] = None,
+                         **kwargs) -> SendResult:
+        return await self._send_attachment(chat_id, audio_path, caption,
+                                           file_name=file_name, reply_to=reply_to,
+                                           metadata=metadata)
+
+    def reply_message_count(self, content: str, metadata: Optional[dict[str, Any]] = None) -> int:
+        """Messages send() would post for content — the stream ceiling's gate
+        (#152012; Discord/Telegram parity). The ceiling calls this on the
+        type(adapter), so a plain method on the class qualifies us."""
+        return max(1, len(self._split_message(content, "")))
 
     async def edit_message(self, chat_id: str, message_id: str, content: str,
                            metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        # Discord parity _edit_overflow_split (discord adapter.py:3267): an oversized
+        # final edit patches chunk 1 into the target and sends chunks 2..N as replies
+        # anchored to the previous chunk, so a long stream-final stays readable instead
+        # of 400ing against Haven's 4000-char content cap. Discord gates the same
+        # behaviour on the API error string because it has no cheap pre-flight.
+        chunks = self._split_message(content, chat_id)
+        if len(chunks) > 1:
+            return await self._edit_overflow_split(chat_id, message_id, chunks)
         try:
             await self._request("PATCH", f"/api/webhooks/{self.token}/messages/{message_id}",
                                 body={"content": content})
         except Exception as e:
             return SendResult(success=False, error=str(e))
         return SendResult(success=True, message_id=str(message_id))
+
+    async def _edit_overflow_split(self, chat_id: str, message_id: str, chunks: list[str]) -> SendResult:
+        """Discord parity (discord adapter.py:3267 _edit_overflow_split): PATCH chunk 1
+        into message_id, POST chunks 2..N each replying to the previous. A continuation
+        failure still returns success plus raw_response['partial_overflow'] so the
+        stream consumer delivers the tail (base.py:1577 contract); only the first-chunk
+        edit failing is a real failure. ``message_id`` returns the LAST delivered chunk
+        (base.py:1582 contract: edits target the newest chunk)."""
+        try:
+            await self._request("PATCH", f"/api/webhooks/{self.token}/messages/{message_id}",
+                                body={"content": chunks[0]})
+        except Exception as e:
+            return SendResult(success=False, error=str(e))
+        continuation_ids: list[str] = []
+        prev_id = str(message_id)
+        delivered = 1
+        for chunk in chunks[1:]:
+            try:
+                result = await self._request("POST", f"/api/webhooks/{self.token}",
+                                             body={"content": chunk, "reply_to": prev_id}, tries=2)
+            except Exception as send_err:
+                # Drop the reply anchor and retry once — Discord adapter.py:3303 fallback
+                # for deleted/invalid anchors.
+                logger.warning("Haven: overflow continuation failed (%s); retrying unanchored", str(send_err)[:120])
+                try:
+                    result = await self._request("POST", f"/api/webhooks/{self.token}",
+                                                 body={"content": chunk}, tries=2)
+                except Exception as retry_err:
+                    last_id = continuation_ids[-1] if continuation_ids else prev_id
+                    return SendResult(success=True, message_id=last_id,
+                                      continuation_message_ids=tuple(continuation_ids),
+                                      raw_response={"partial_overflow": True, "delivered_chunks": delivered,
+                                                   "total_chunks": len(chunks), "last_message_id": last_id,
+                                                   "continuation_message_ids": tuple(continuation_ids)})
+            new_id = str(result.get("message_id") or "")
+            if new_id:
+                continuation_ids.append(new_id)
+                self._sent_ids.append(new_id)
+                self._save_persisted_state()
+                prev_id = new_id
+            delivered += 1
+            await asyncio.sleep(2.1)  # stay inside Haven's 30 req/min webhook budget
+        last_id = continuation_ids[-1] if continuation_ids else str(message_id)
+        return SendResult(success=True, message_id=last_id,
+                          continuation_message_ids=tuple(continuation_ids),
+                          raw_response={"message_ids": tuple([str(message_id), *continuation_ids]),
+                                        "last_message_id": last_id,
+                                        "continuation_message_ids": tuple(continuation_ids)})
+
+    async def delete_message(self, chat_id: str, message_id: str) -> bool:
+        """Base contract: True on success; a platform without a deletion API returns False
+        and callers leave it. Haven REST has the route (verified on the live server:
+        DELETE /api/webhooks/:token/messages/:messageId) so the stream consumer can clear
+        a stale preview next to a fresh final, and ephemeral system replies can expire.
+        chat_id is unused: the route scopes to the webhook's own channel; the server
+        deletes the bot's own webhook posts without moderation and 403s foreign posts."""
+        mid = str(message_id or "").strip()
+        if not mid.isdigit():  # Haven message ids are integers (sentinels read as no-op)
+            return False
+        try:
+            result = await self._request("DELETE", f"/api/webhooks/{self.token}/messages/{mid}")
+        except Exception as e:
+            logger.debug("Haven: delete_message failed (%s): %s", mid, str(e)[:120])
+            return False
+        return bool(result.get("success", True))
 
     def _split_message(self, content: str, chat_id: str) -> list[str]:
         limit = min(self.max_message_length, self.max_message_length_for_chat(chat_id))
@@ -1016,14 +1518,61 @@ class HavenAdapter(BasePlatformAdapter):
 
 
 async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Optional[str] = None,
-                           media_files: Optional[list[str]] = None, force_document: bool = False) -> dict[str, Any]:
-    """Out-of-process delivery for cron jobs running apart from the gateway (send_message tool)."""
+                           media_files: Optional[list] = None, force_document: bool = False,
+                           caption: Optional[str] = None) -> dict[str, Any]:
+    """Out-of-process delivery for cron jobs running apart from the gateway (send_message tool).
+
+    Mirrors Discord's standalone sender grammar: media_files entries are bare paths or
+    (path, is_voice) tuples; caption rides on the first uploaded file (caption_pending),
+    missing files fall back to posting the caption as plain text. Haven's webhook file
+    route consumes the same payload_json/files[0] multipart as the live adapter
+    (webhookFiles.js:99-103), so attachments are actually delivered here instead of
+    silently dropped. force_document is a no-op: every media file is uploaded raw.
+    """
     extra = getattr(pconfig, "extra", {}) or {}
     token = str(_env_or_extra(extra, "HAVEN_TOKEN", "token") or "").strip()
     base = str(_env_or_extra(extra, "HAVEN_BASE_URL", "base_url") or "").rstrip("/")
     if not token or not base:
         return send_error("HAVEN_TOKEN and HAVEN_BASE_URL must be configured")
+    media: list[str] = []
+    for entry in media_files or []:
+        if isinstance(entry, (tuple, list)):
+            media.append(str(entry[0]))
+        else:
+            media.append(str(entry))
+    # Caption wire-fit, same rule as live _send_attachment: Haven rejects content over
+    # 4000 UTF-16 units even on file uploads (server.js:1754), while core's
+    # _media_caption_split allows captions up to 4096 codepoints. An over-limit caption
+    # rides text chunks instead of the media bubble, so nothing 400s and nothing is lost.
+    if caption and sum(2 if ord(ch) > 0xFFFF else 1 for ch in caption) > 4000:
+        message = (f"{message}\n\n{caption}" if message else caption).strip()
+        caption = None
     chunks = [message[i:i + DEFAULT_REPLY_CHUNK] for i in range(0, len(message), DEFAULT_REPLY_CHUNK)]
+    caption_pending = bool(caption)
+    warnings: list[str] = []
+    url = f"{base}/api/webhooks/{token}"
+
+    async def _post(client, *, body=None, multipart=None):
+        """POST json or multipart with Retry-After pacing on 429s -> (ok, message_id, error)."""
+        for attempt in range(4):
+            if multipart is not None:
+                response = await client.post(url, files=multipart)
+            else:
+                response = await client.post(url, json=body)
+            if response.status_code == 429:
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    wait = float(retry_after) if retry_after else 2.5
+                except (TypeError, ValueError):
+                    wait = 2.5
+                await asyncio.sleep(min(max(wait, 2.5) * (attempt + 1), 30.0))
+                continue
+            if response.status_code >= 400:
+                return False, "", f"HTTP {response.status_code}"
+            data = json.loads(response.text or "{}")
+            return True, str(data.get("message_id") or ""), ""
+        return False, "", "rate-limited after 4 attempts"
+
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             last_id = ""
@@ -1031,27 +1580,74 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
                 body = {"content": part}
                 if thread_id:
                     body["thread_id"] = str(thread_id)
-                for attempt in range(4):
-                    response = await client.post(f"{base}/api/webhooks/{token}", json=body)
-                    if response.status_code == 429:
-                        retry_after = response.headers.get("Retry-After")
-                        try:
-                            wait = float(retry_after) if retry_after else 2.5
-                        except (TypeError, ValueError):
-                            wait = 2.5
-                        await asyncio.sleep(min(max(wait, 2.5) * (attempt + 1), 30.0))
-                        continue
-                    break
-                if response.status_code >= 400:
-                    return send_error(f"Haven standalone send failed: HTTP {response.status_code} (chunk {idx + 1}/{len(chunks)})")
-                data = json.loads(response.text or "{}")
-                last_id = str(data.get("message_id") or last_id)
-                if idx + 1 < len(chunks):
+                ok, mid, err = await _post(client, body=body)
+                if not ok:
+                    return send_error(f"Haven standalone send failed: {err} (chunk {idx + 1}/{len(chunks)})")
+                if mid:
+                    last_id = mid
+                if idx + 1 < len(chunks) or media:
                     await asyncio.sleep(2.1)  # 30 requests/minute limiter
-            return {"success": True, "message_id": last_id, "chunks": len(chunks)}
+            from pathlib import Path
+
+            for media_path in media:
+                p = Path(media_path)
+                if not p.exists():
+                    if caption_pending:
+                        fb = {"content": caption or ""}
+                        if thread_id:
+                            fb["thread_id"] = str(thread_id)
+                        ok, _mid, err = await _post(client, body=fb)
+                        if not ok:
+                            logger.warning("Haven caption-fallback send failed for missing media: %s", err)
+                        caption_pending = False
+                    warnings.append(f"media file not found: {p.name}")
+                    continue
+                payload: dict[str, Any] = {}
+                if caption_pending:
+                    payload["content"] = caption or ""
+                    caption_pending = False
+                if thread_id:
+                    payload["thread_id"] = str(thread_id)
+                multipart = {
+                    "payload_json": (None, json.dumps(payload), "application/json"),
+                    "files[0]": (p.name, p.read_bytes(), "application/octet-stream"),
+                }
+                ok, mid, err = await _post(client, multipart=multipart)
+                if not ok:
+                    return send_error(f"Haven standalone media send failed: {err} ({p.name})")
+                if mid:
+                    last_id = mid
+                await asyncio.sleep(2.1)
+            if caption_pending and caption:
+                # No upload carried the caption: post it so it is never lost.
+                fb = {"content": caption}
+                if thread_id:
+                    fb["thread_id"] = str(thread_id)
+                ok, mid, err = await _post(client, body=fb)
+                if ok and mid:
+                    last_id = mid
+        result = {"success": True, "message_id": last_id, "chunks": len(chunks)}
+        if warnings:
+            result["warnings"] = warnings
+        return result
     except Exception as e:
         logger.debug("Haven standalone send raised", exc_info=True)
         return send_error(f"Haven standalone send failed: {e}")
+
+
+# Cron/send_message media policy: with policy=None the core routes media-bearing sends
+# through generic routing that drops attachments for plugins whose standalone sender
+# ignores media_files. Declaring the policy makes media go to _standalone_send with
+# caption/media_files kwargs; reply_file_over mirrors MAX_SPLIT_MESSAGES (ceiling chip).
+try:
+    from gateway.platforms.send_targets import StandaloneSendPolicy
+
+    _STANDALONE_POLICY = StandaloneSendPolicy(
+        label="Haven", media=True, captionable=True, empty_list_between_chunks=True,
+        reply_file_over=8,
+    )
+except Exception:
+    _STANDALONE_POLICY = None
 
 
 def register(ctx):
@@ -1069,6 +1665,7 @@ def register(ctx):
         env_enablement_fn=_env_enablement,
         cron_deliver_env_var="HAVEN_HOME_CHANNEL",
         standalone_sender_fn=_standalone_send,
+        standalone_send=_STANDALONE_POLICY,
         allowed_users_env="HAVEN_ALLOWED_USERS",
         allow_all_env="HAVEN_ALLOW_ALL_USERS",
         max_message_length=DEFAULT_REPLY_CHUNK,
