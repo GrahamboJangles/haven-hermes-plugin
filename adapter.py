@@ -46,7 +46,7 @@ import uuid
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote as _quote_url
 
 from gateway.config import Platform
 
@@ -85,7 +85,32 @@ except ImportError:  # gated by check_haven_requirements(); keep importable for 
 logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_LENGTH = 4000  # Haven webhook content cap
+_HAVEN_WIRE_CAP = MAX_MESSAGE_LENGTH  # alias mirrored onto the adapter class (core reads the CLASS attr)
 DEFAULT_REPLY_CHUNK = 2400  # our chunk size: comfortably under the server cap
+
+
+# Markdown-link URL passthrough (Discord _format_discord_markdown_link parity): chars quote()
+# must NOT escape inside the <...> target of a [label](<url>) link.
+_MARKDOWN_LINK_SAFE_URL_CHARS = ":/?#[]@!$&'*+,;=%"
+
+
+def _utf16_len(text: str) -> int:
+    """UTF-16 code units of ``text``: Haven's webhook route measures the 4000-char content cap
+    with JS ``string.length`` (server.js:1754), which counts each astral character (emoji,
+    many CJK-extension glyphs) as 2. Python ``len`` counts codepoints, so astral-heavy replies
+    measured in codepoints can exceed the wire cap; every split here measures in these units."""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text or "")
+
+
+def _utf16_take(text: str, budget: int) -> tuple[str, str]:
+    """Split ``text`` at the largest prefix fitting ``budget`` UTF-16 units -> (taken, rest)."""
+    units = 0
+    for i, ch in enumerate(text):
+        u = 2 if ord(ch) > 0xFFFF else 1
+        if units + u > budget:
+            return text[:i], text[i:]
+        units += u
+    return text, ""
 DEFAULT_BIND = "127.0.0.1:8646"
 DEFAULT_PATH = "/haven-callback"
 _TRUTHY = {"1", "true", "yes", "on"}
@@ -249,12 +274,32 @@ class HavenAdapter(BasePlatformAdapter):
     # is 4000 and components ride alongside the text.
     _EA_CARD_CAP = 3600
 
+    # Haven renders the same markdown family as Discord: fenced code blocks are native, so
+    # verbose tool-arg previews ship fenced (run_turn_progress.py:373 getattr).
+    supports_code_blocks = True
+
+    @property
+    def message_len_fn(self):
+        """Core's length unit for this platform: UTF-16 code units, matching the webhook
+        route's JS ``string.length`` cap (server.js:1754). Base defaults to ``len`` (codepoints),
+        which undercounts astral text; with this override core's truncate_message and the
+        exec-approval card fit (_ea_fit vs _EA_CARD_CAP) budget against the real wire limit."""
+        return _utf16_len
+
     # Long-reply file handoff (#152012; Discord/Telegram parity): a reply needing more
     # messages than this goes out as one .md upload via stream_consumer_ceiling, which
     # then deletes the sealed heads/preview through our delete_message. Qualification
     # needs this cap plus reply_message_count and a native send_document whose signature
     # carries the handoff's kwargs (file_name/reply_to/metadata) — all present below.
     MAX_SPLIT_MESSAGES = 8
+
+    # Mirror the wire cap onto the CLASS: core budgets via getattr(adapter, "MAX_MESSAGE_LENGTH", d),
+    # and the base default (base.py:1886 max_message_length_for_chat, run_turn_final_reconcile.py:48,
+    # stream_consumer_fallback.py:370/:575) is 4096 CODEPOINTS - above Haven's 4000 UTF-16-unit
+    # webhook cap (server.js:1754, measures JS string.length). Those lanes could ship 4001-4096-unit
+    # messages the server 400s and drops silently. helpers.py:1344/:1405 (_over_reply_cap fast path)
+    # also reads 0 when absent, disabling its fast path; the class attr restores it.
+    MAX_MESSAGE_LENGTH = _HAVEN_WIRE_CAP
 
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("haven"))
@@ -334,6 +379,19 @@ class HavenAdapter(BasePlatformAdapter):
         # but a model switch can be contemplated longer than a reasoning toggle, so the
         # TTL rides _card_expiry_s, not _choice_ttl_s.
         self._model_picker_state: dict[str, dict] = {}
+        # Clarify dropdown card (send_clarify): clarify_id -> (card msg, delivered content).
+        # Core retires a card whose clarify ended without a selection click (timeout, reset,
+        # prose override, typed answer) via retire_clarify_card; a choice click is terminal so
+        # it pops the entry itself, an "Other" tap leaves it live for the typed answer.
+        self._clarify_cards: dict[str, tuple] = {}   # clarify_id -> (card msg, content)
+        # Vault one-time-code cards (the parity counterpart of the
+        # gateway/session_vault_code_card.py offer; presence of
+        # send_vault_code_prompt on the class is what gates it). Entry:
+        # code_id -> {user_id, site, channel, card: (msg_id, buttons),
+        # submit, expires_at}. Author-bound: only the entry's user_id may
+        # consume a typed code, and the code value itself is never stored
+        # in this table nor logged on any lane that carries it.
+        self._vault_codes: dict[str, dict] = {}
         # Observed Haven user FK <-> username pairs (signed callbacks carry both shapes
         # at different points). The authz alias hooks below read ONLY these real
         # observations, never a widening guess.
@@ -767,6 +825,14 @@ class HavenAdapter(BasePlatformAdapter):
             # because registered slash turns still carry the numeric FK.
             self._observe_user_id(user_id, username)
             user_id = username
+        if not is_bot_post and await self._vault_code_intercept(user_id, content):
+            # Author-bound typed one-time code for a live vault card: consumed
+            # BEFORE the sender/mention gates (a bare "482913" carries no
+            # mention, so the mention gate would eat it). The author check
+            # lives inside the intercept (entry-bound), and True means the
+            # message never reaches handle_message: the code is not journaled,
+            # not logged, and nothing on this path echoes content.
+            return
         if not is_bot_post and not self._sender_allowed(user_id, channel_code, username):
             logger.warning("Haven: dropping message from unauthorized sender user=%s username=%s (add to HAVEN_ALLOWED_USERS)",
                            hash_for_log(user_id), username)
@@ -878,7 +944,9 @@ class HavenAdapter(BasePlatformAdapter):
         picks, ``appr:<approval_id>:<choice>`` exec-approval taps,
         ``sc:<choice>:<confirm_id>`` slash-confirm taps, ``ch:<picker_id>``
         flat choice-picker picks, ``mp:<picker_id>`` model-picker picks, and
-        ``up:<y|n>:<prompt_id>`` /update answer taps."""
+        ``up:<y|n>:<prompt_id>`` /update answer taps. ``vc:<code_id>`` taps on
+        vault one-time-code cards only confirm the lane; the code itself comes
+        back typed, consumed in the listener lane."""
         interaction = payload.get("interaction") or {}
         custom_id = str(interaction.get("custom_id") or "")
         if interaction.get("id") and self._dedup.is_duplicate(f"i:{interaction['id']}"):
@@ -898,6 +966,9 @@ class HavenAdapter(BasePlatformAdapter):
         if custom_id.startswith("mp:"):
             await self._resolve_model_pick(interaction)
             return
+        if custom_id.startswith("vc:"):
+            await self._resolve_vault_code_tap(interaction)
+            return
         if not custom_id.startswith("cl:"):
             logger.debug("Haven: ignoring interaction %s", hash_for_log(custom_id))
             return
@@ -915,10 +986,15 @@ class HavenAdapter(BasePlatformAdapter):
                 picks = [str(v) for v in values]
                 if picks == ["__other__"]:
                     mark_awaiting_text(clarify_id)
+                    # Not terminal (Slack parity): the typed answer rides text-intercept and
+                    # core then retires this very card via retire_clarify_card, so the entry
+                    # stays until that happens.
                     return
+                self._clarify_cards.pop(clarify_id, None)  # terminal click
                 resolved = [labels[int(p)] if p.isdigit() and 0 <= int(p) < len(labels) else p for p in picks]
                 resolve_gateway_clarify(clarify_id, ", ".join(resolved))
             elif fields:  # modal_submit fallback form (no text boxes in normal messages)
+                self._clarify_cards.pop(clarify_id, None)  # terminal click
                 answers = [str(f.get("value") or "") for f in fields if isinstance(f, dict)]
                 resolve_gateway_clarify(clarify_id, "\n".join(a for a in answers if a))
         except Exception:
@@ -1131,7 +1207,51 @@ class HavenAdapter(BasePlatformAdapter):
         except Exception as e:
             logger.info("Haven: clarify components refused (%s); falling back to text", str(e)[:120])
             return await super().send_clarify(chat_id, question, choices, clarify_id, session_key, metadata)
-        return SendResult(success=True, message_id=str(result.get("message_id") or "") or None)
+        mid = str(result.get("message_id") or "")
+        if mid:
+            # Card memory for retire_clarify_card: core rewrites the card to its
+            # terminal state when the clarify ends without a selection click.
+            self._bounded_card(self._clarify_cards, clarify_id, (mid, content))
+        return SendResult(success=True, message_id=mid or None)
+
+    async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
+        """Rewrite a still-live clarify dropdown into a terminal, component-less card.
+
+        Core presence-gates this surface (`retire = getattr(type(adapter),
+        "retire_clarify_card", None)` at gateway/plugin_command_choice.py:59, and
+        awaits it on the typed-answer lane at gateway/run_inbound.py:434) when the
+        clarify ends without a selection click — the wait timed out, the session
+        was reset, prose overrode the prompt, or the answer came in as text.
+        Without it the dropdown stays answerable forever: taps land in
+        _handle_interaction's no-op guard, but the card still looks live.
+        Parity with Slack's implementation (Slack adapter.py:5766): keyed by the
+        core's clarify_id (a later call can never touch a newer card), single-use
+        pop BEFORE the first await (core's run_inbound.py:483 relies on that
+        synchronicity), unknown/already-resolved ids are no-ops.
+
+        Haven has no per-component "disabled" flag for select boxes like Discord's
+        (the chips' grey-out path), but webhookEdit.js (grounded live from the
+        haven container) replaces content AND components in one PATCH and "an
+        empty list takes them off": content becomes the question plus core's
+        expiry notice, components [] strips the dropdown — same terminal look as
+        Slack rewriting the Block-Kit card.
+        """
+        target = self._clarify_cards.pop(str(clarify_id), None)
+        if target is None:
+            return
+        message_id, question_text = target
+        if not message_id:
+            return
+        note = str(notice or "").strip()
+        new_text = f"{question_text}\n\n{note}".strip() if note else str(question_text)
+        # Haven counts content in UTF-16 units (server.js content.length check).
+        if sum(2 if ord(ch) > 0xFFFF else 1 for ch in new_text) > 4000:
+            new_text = new_text.encode("utf-16-le")[:7800].decode("utf-16-le", errors="ignore") + "…"
+        try:
+            await self._request("PATCH", f"/api/webhooks/{self.token}/messages/{message_id}",
+                                body={"content": new_text, "components": []})
+        except Exception:
+            logger.debug("Haven: retire clarify card failed", exc_info=True)
 
     # ── exec-approval + slash-confirm cards (Discord-gateway style) ──────
 
@@ -1465,6 +1585,162 @@ class HavenAdapter(BasePlatformAdapter):
         if result_text:
             await self._reply_notice(message_id, result_text)
 
+    async def send_vault_code_prompt(self, chat_id: str, site: str, hint: str,
+                                     *, user_id: str, submit, timeout_s: float,
+                                     metadata: Optional[dict[str, Any]] = None) -> SendResult:
+        """One-time-code card for the vault browser sign-in
+        (gateway/session_vault_code_card.py posts this when the class defines it
+        and reads the outcome via _approval_send_outcome: a failed send makes
+        core raise VaultPromptUnavailable, so returning success=False on POST
+        failure is the clean fallback and must register nothing).
+
+        The lane is weaker than Discord/Slack: Haven 4.31.0 has no modal or
+        private input (webhookEdit.js exposes only content/components edits),
+        so the code comes back as a TYPED message consumed by
+        _vault_code_intercept in the listener lane. That means the code is
+        briefly visible in-thread to members who can see it — accepted because
+        it is a one-time code that dies with the request timeout (and the
+        vault's own email/whatever delivery already told one member), and the
+        only route available here. Author-bound (only the turn author's next
+        code-shaped message is consumed) and the value is never journaled,
+        logged, or relayed to the agent: submit() hands it straight to the
+        waiting core request."""
+        prompt_id = uuid.uuid4().hex[:12]
+        who = str(user_id or "").strip() or "the turn author"
+        head = "🔐 **Vault Needs a One-Time Code**"
+        body_text = (
+            f"{head}\n\n**{site}** sign-in needs the one-time code the vault just sent you."
+            + (f"\n{hint}" if hint else "")
+            + f"\n\nOnly **{who}** can answer: type the code as your next message. "
+            "It is used once, dies when the sign-in times out, and is never relayed "
+            "to the agent or logged. On this Haven server the code stays visible in "
+            "chat (no private input here) — retire nothing until the card dims."
+        )
+        if sum(2 if ord(ch) > 0xFFFF else 1 for ch in body_text) > 4000:
+            # Discord counts content in UTF-16 units: slice in units, not codepoints.
+            body_text = body_text.encode("utf-16-le")[:7800].decode("utf-16-le", errors="ignore") + "…"
+        buttons = [{"type": 2, "style": 1, "label": "Enter code", "custom_id": f"vc:{prompt_id}"[:100]}]
+        try:
+            result = await self._request("POST", f"/api/webhooks/{self.token}",
+                                         body={"content": body_text,
+                                               "components": [{"type": 1, "components": buttons}]})
+        except Exception as e:
+            return SendResult(success=False, error=f"haven: vault code card refused: {str(e)[:120]}")
+        message_id = str(result.get("message_id") or "") or None
+        if not message_id:
+            return SendResult(success=False, error="haven: vault code card posted without message_id")
+        entry = {"user_id": who, "site": str(site or ""), "channel": chat_id,
+                 "card": (message_id, buttons), "submit": submit,
+                 "expires_at": time.monotonic() + max(1.0, float(timeout_s))}
+        self._bounded_card(self._vault_codes, prompt_id, entry)
+        # Haven-side retirement mirrors the core deadline (+2s margin so a code
+        # arriving right at the request timeout still submits before we dim).
+        task = asyncio.create_task(self._expire_vault_code_later(prompt_id, max(1.0, float(timeout_s)) + 2.0))
+        self._expiry_tasks.add(task)
+        task.add_done_callback(self._expiry_tasks.discard)
+        self._sent_ids.append(message_id)
+        self._save_persisted_state()
+        logger.info("Haven: vault code card for %s posted (author %s, ttl %.0fs)",
+                    hash_for_log(chat_id), hash_for_log(who), float(timeout_s))
+        return SendResult(success=True, message_id=message_id)
+
+    def _live_vault_code(self, code_id: str):
+        """The pending entry for a live (unexpired) vault code card, else None.
+        The expires_at check mirrors Slack's _live_vault_code_card: a code that
+        arrives after core's request.wait(timeout_s) must fail closed even when
+        the dimming task has not fired yet."""
+        entry = self._vault_codes.get(code_id)
+        if entry is None or time.monotonic() >= entry["expires_at"]:
+            return None
+        return entry
+
+    async def _resolve_vault_code_tap(self, interaction: dict) -> None:
+        """Tap on the card's "Enter code" button (``vc:<code_id>``). There is no
+        private input to open, so the tap only acknowledges the lane and sends
+        the author to the typed step; the entry stays live until the CODE
+        arrives or the request retires (submit() is the single-use authority —
+        a second tap changes nothing). Non-author taps are told so; an ended
+        prompt dims the card like every stale resolver above."""
+        parts = str(interaction.get("custom_id") or "").split(":")
+        if len(parts) != 2:
+            return
+        code_id = parts[1]
+        message_id = str(interaction.get("message_id") or "") or None
+        entry = self._vault_codes.get(code_id)
+        if entry is None or time.monotonic() >= entry["expires_at"]:
+            self._vault_codes.pop(code_id, None)
+            await self._disable_card_buttons(message_id or (entry["card"][0] if entry else ""), None)
+            if entry:
+                await self._reply_notice(message_id or entry["card"][0],
+                                         "That code prompt has ended — nothing was entered.")
+            return
+        user = interaction.get("user") or {}
+        actor = str(user.get("username") or user.get("id") or "").strip()
+        if actor and actor.casefold() != str(entry["user_id"]).casefold():
+            await self._reply_notice(message_id or entry["card"][0],
+                                     f"This code prompt belongs to **{entry['user_id']}**; "
+                                     "only they can enter it.")
+            return
+        await self._reply_notice(message_id or entry["card"][0],
+                                 "Ready — now type the code as your next message. "
+                                 "It will be used once, for this sign-in only.")
+
+    async def _expire_vault_code_later(self, code_id: str, ttl_s: float) -> None:
+        await asyncio.sleep(max(0.0, ttl_s))
+        entry = self._vault_codes.pop(code_id, None)
+        if not entry:
+            return  # consumed or superseded already: silence
+        await self._disable_card_buttons(entry["card"][0], entry["card"][1])
+        await self._reply_notice(entry["card"][0],
+                                 "Code prompt expired — the sign-in timed out; nothing was entered.")
+
+    async def _vault_code_intercept(self, user_id: str, content: str) -> bool:
+        """Listener-lane hand-off of a typed one-time code (see the lane note in
+        send_vault_code_prompt). True = this message WAS the code: the most
+        recent live entry whose author matches (casefold; empty authors never
+        match) got submit() and retired — dim card, toast the outcome, and the
+        message stops here (never reaches handle_message, so the code is not
+        journaled, echoed or logged anywhere).
+
+        Shape gate: 4-32 chars, letters/digits/spaces/hyphens, starts and ends
+        alphanumeric, and MUST contain a digit — pure words ("yes", "thanks")
+        fall through as normal messages. The accepted cost is letter-only
+        codes never intercepting (vault OTPs are digit-bearing). submit()
+        returning False (already settled by another route, timed out, or turn
+        stopped) fails closed with the ended toast either way."""
+        code = (content or "").strip()
+        if not code or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 -]{2,30}[A-Za-z0-9]", code):
+            return False
+        if not any(ch.isdigit() for ch in code):
+            return False
+        author = str(user_id or "").strip().casefold()
+        if not author:
+            return False
+        code_id = None
+        entry = None
+        for candidate_id, candidate in self._vault_codes.items():
+            if (candidate["user_id"].casefold() == author
+                    and time.monotonic() < candidate["expires_at"]):
+                code_id = candidate_id
+                entry = candidate  # last match wins: newest prompt for this human
+        if code_id is None:
+            return False  # nothing live for this author: ordinary message
+        self._vault_codes.pop(code_id, None)
+        try:
+            accepted = bool(code) and bool(entry["submit"](code))
+        except Exception:
+            logger.warning("Haven: vault code submit failed", exc_info=True)
+            accepted = False
+        code = ""
+        await self._disable_card_buttons(entry["card"][0], entry["card"][1])
+        await self._reply_notice(entry["card"][0],
+                                 "✅ Code received — the sign-in can continue."
+                                 if accepted else
+                                 "That code prompt had already ended — nothing was entered.")
+        logger.info("Haven: vault code hand-off resolved for author %s (accepted=%s)",
+                    hash_for_log(author), accepted)
+        return True
+
     async def send_update_prompt(
         self, chat_id: str, prompt: str, default: str = "", session_key: str = "",
         metadata: Optional[dict[str, Any]] = None) -> SendResult:
@@ -1758,26 +2034,44 @@ class HavenAdapter(BasePlatformAdapter):
 
     def _split_message(self, content: str, chat_id: str) -> list[str]:
         limit = min(self.max_message_length, self.max_message_length_for_chat(chat_id))
+        # Unit-aware packing: Haven's webhook route caps 'content' at 4000 UTF-16 code units
+        # (server.js:1754 measures with JS string.length, surrogate pairs = 2). Codepoint
+        # math (len) undercounts astral text (emoji), letting astral-heavy replies build
+        # over-cap chunks the server 400s and the reply then silently drops.
         paragraphs = [p for p in content.split("\n") if p.strip()]
         chunks: list[str] = []
         current = ""
         for paragraph in paragraphs:
-            if len(paragraph) > limit:
+            if _utf16_len(paragraph) > limit:
                 if current:
                     chunks.append(current)
                     current = ""
-                for start in range(0, len(paragraph), limit):
-                    chunks.append(paragraph[start:start + limit])
+                rest = paragraph
+                while rest:
+                    piece, rest = _utf16_take(rest, limit)
+                    chunks.append(piece)
                 continue
             candidate = f"{current}\n{paragraph}" if current else paragraph
-            if len(candidate) > limit:
+            if _utf16_len(candidate) > limit:
                 chunks.append(current)
                 current = paragraph
             else:
                 current = candidate
         if current:
             chunks.append(current)
-        return chunks or [content[:limit]]
+        return chunks or [_utf16_take(content, limit)[0]]
+
+    def format_tool_preview(self, preview) -> str:
+        """Clickable truncated-URL preview (Discord adapter.py:706 + _format_discord_markdown_link
+        :62 parity): core's verbose progress line ships preview.text, a cut-down URL that base
+        renders as dead plain text. A preview carrying a real url stays a link via the
+        [label](<url>) form; the angle brackets stop the client unfurling an embed card."""
+        url = getattr(preview, "url", None)
+        text = str(getattr(preview, "text", "") or "")
+        if not url:
+            return text
+        label = text.replace("]", "\\]")
+        return f"[{label}](<{_quote_url(str(url), safe=_MARKDOWN_LINK_SAFE_URL_CHARS)}>)"
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
         return {"name": self._channel_names.get(chat_id) or chat_id, "type": "channel", "chat_id": chat_id}
@@ -1813,7 +2107,13 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
     if caption and sum(2 if ord(ch) > 0xFFFF else 1 for ch in caption) > 4000:
         message = (f"{message}\n\n{caption}" if message else caption).strip()
         caption = None
-    chunks = [message[i:i + DEFAULT_REPLY_CHUNK] for i in range(0, len(message), DEFAULT_REPLY_CHUNK)]
+    # Unit-aware packing (same rule as _split_message): DEFAULT_REPLY_CHUNK counts UTF-16
+    # code units, so astral-heavy standalone replies cannot build over-wire-cap chunks.
+    chunks: list[str] = []
+    rest = message
+    while rest:
+        piece, rest = _utf16_take(rest, DEFAULT_REPLY_CHUNK)
+        chunks.append(piece)
     caption_pending = bool(caption)
     warnings: list[str] = []
     url = f"{base}/api/webhooks/{token}"
