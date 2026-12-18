@@ -293,6 +293,16 @@ class HavenAdapter(BasePlatformAdapter):
     # carries the handoff's kwargs (file_name/reply_to/metadata) — all present below.
     MAX_SPLIT_MESSAGES = 8
 
+    # Cron outbound gate (gateway/delivery.py:288 `getattr(adapter, "splits_long_messages",
+    # False)`): with the False base default (base.py:1779) _cap_oversized_output truncates
+    # cron payloads over MAX_PLATFORM_OUTPUT=4000 with a "full output saved to ..." footer
+    # BEFORE send() ever sees them. Haven chunks every payload natively — send() packs
+    # _split_message chunks and _standalone_send mirrors the split — so the adapter must
+    # declare True and receive the full payload (Telegram/Discord chunkers set it too;
+    # relay/adapter.py:124 is the in-core precedent). Without it, a long cron delivery
+    # silently loses everything past 4000 chars on Haven.
+    splits_long_messages = True
+
     # Mirror the wire cap onto the CLASS: core budgets via getattr(adapter, "MAX_MESSAGE_LENGTH", d),
     # and the base default (base.py:1886 max_message_length_for_chat, run_turn_final_reconcile.py:48,
     # stream_consumer_fallback.py:370/:575) is 4096 CODEPOINTS - above Haven's 4000 UTF-16-unit
@@ -300,6 +310,16 @@ class HavenAdapter(BasePlatformAdapter):
     # messages the server 400s and drops silently. helpers.py:1344/:1405 (_over_reply_cap fast path)
     # also reads 0 when absent, disabling its fast path; the class attr restores it.
     MAX_MESSAGE_LENGTH = _HAVEN_WIRE_CAP
+
+    # Final-edit contract (gateway/run_turn_final_reconcile.py:45 `getattr(adapter,
+    # "SPLITS_OVERSIZED_FINAL_EDIT", False) is True` in _edit_carries_whole): with the False
+    # base default the size fallback marks an oversized final edit as NOT whole, so preview
+    # reconcile deletes+resends the final instead of trusting one edit_message to carry it.
+    # Haven carries it: edit_message pre-flights _split_message and _edit_overflow_split
+    # PATCHes chunk 1 + POSTs chunks 2..N as anchored continuations (adapter.py:1959+), so
+    # declare True and core edits the preview in place. Telegram pins the same attr
+    # (telegram adapter.py:446).
+    SPLITS_OVERSIZED_FINAL_EDIT: bool = True
 
     def __init__(self, config, **kwargs):
         super().__init__(config=config, platform=Platform("haven"))
@@ -452,6 +472,15 @@ class HavenAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._mark_disconnected()
+        # Teardown drain FIRST (Discord disconnect parity, discord adapter.py:1627-1628:
+        # "Cancel the liveness probe first so it can't fire a spurious fatal/reconnect
+        # mid-teardown"). Haven's long sleepers are the card-lifecycle TTL tasks: the
+        # _expiry_tasks set carries asyncio.sleep(_card_expiry_s=1830)/_choice_ttl_s=120
+        # waits. Left pending at shutdown they either complete mid-teardown and PATCH via
+        # _request after the client is closed (RuntimeError "Haven HTTP client is not
+        # initialised" lands as an unretrieved task exception) or die unrun
+        # ("Task was destroyed but it is pending!" noise). Cancel + drain = silent teardown.
+        await self._cancel_expiry_tasks()
         with contextlib.suppress(Exception):
             self._release_platform_lock()
         if self._server is not None:
@@ -461,6 +490,19 @@ class HavenAdapter(BasePlatformAdapter):
             with contextlib.suppress(Exception):
                 await self._client.aclose()
             self._client = None
+
+    async def _cancel_expiry_tasks(self) -> None:
+        """Cancel + drain every live card-lifecycle TTL task (approval/choice/model-
+        picker/vault expiry and mid-send dim tasks, all tracked in _expiry_tasks).
+        Cancelling each first, then awaiting over a snapshot, consumes the CancelledError
+        so asyncio prints neither 'exception was never retrieved' nor 'Task was
+        destroyed but it is pending!' during teardown."""
+        for task in list(self._expiry_tasks):
+            task.cancel()
+        for task in list(self._expiry_tasks):
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        self._expiry_tasks.clear()
 
     async def _register_command(self) -> None:
         body = {"command": self.register_command, "description": "Ask the Hermes agent a question"}
@@ -1925,7 +1967,13 @@ class HavenAdapter(BasePlatformAdapter):
         return max(1, len(self._split_message(content, "")))
 
     async def edit_message(self, chat_id: str, message_id: str, content: str,
-                           metadata: Optional[dict[str, Any]] = None) -> SendResult:
+                           metadata: Optional[dict[str, Any]] = None,
+                           *, finalize: bool = False) -> SendResult:
+        # Core contract (gateway/stream_consumer_transport.py:33): "adapters must accept
+        # finalize= even when False (test-guarded)"; every sibling plugin adapter declares
+        # ``*, finalize: bool = False`` (buzz/google_chat/matrix/mattermost/whatsapp). Haven
+        # accepts it and layout does not change on finalize (Telegram re-renders MarkdownV2
+        # only then); overflow splitting below applies to every edit, finalize or not.
         # Discord parity _edit_overflow_split (discord adapter.py:3267): an oversized
         # final edit patches chunk 1 into the target and sends chunks 2..N as replies
         # anchored to the previous chunk, so a long stream-final stays readable instead
