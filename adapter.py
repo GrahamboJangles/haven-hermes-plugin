@@ -208,7 +208,10 @@ def _parse_haven_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str
     match = _HAVEN_TARGET_RE.fullmatch(raw)
     if match:
         return match.group(1).lower(), (match.group(2) or None)
-    wanted = raw.lstrip("#").strip().lower()
+    # A display name may carry the same ':<root message id>' thread suffix.
+    stem, sep, suffix = raw.rpartition(":")
+    wanted = (stem if sep and suffix.isdigit() else raw).lstrip("#").strip().lower()
+    thread = suffix if (sep and suffix.isdigit()) else None
     if not wanted:
         return None
     for code_env, name_env in (("HAVEN_HOME_CHANNEL", "HAVEN_HOME_CHANNEL_NAME"),
@@ -216,7 +219,7 @@ def _parse_haven_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str
         code = str(_get_scoped_secret(code_env, "") or "").strip()
         display = str(_get_scoped_secret(name_env, "") or "").strip().lstrip("#").lower()
         if code and display and wanted == display:
-            return code.lower(), None
+            return code.lower(), thread
     return None
 
 
