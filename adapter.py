@@ -173,6 +173,9 @@ _ENV_SPEC = (
     ("HAVEN_CALLBACK_PATH", "callback_path", None),
     ("HAVEN_BOT_NAME", "bot_name", None),
     ("HAVEN_REGISTER_COMMAND", "register_command", None),
+    ("HAVEN_BOARD_CHANNEL", "board_channel", None),
+    ("HAVEN_BOARD_TOKEN", "board_token", None),
+    ("HAVEN_BOARD_CHANNEL_NAME", "board_channel_name", None),
 )
 
 
@@ -186,6 +189,35 @@ def _truthy_extra(extra: dict, env: str, key: str, default: bool) -> bool:
     if raw:
         return str(raw).lower() in _TRUTHY
     return bool(extra.get(key, default))
+
+
+_HAVEN_TARGET_RE = re.compile(r"([0-9a-f]{8})(?::([0-9]+))?", re.IGNORECASE)
+
+
+def _parse_haven_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str]]]:
+    """Native Haven send targets: an 8-hex channel code, optionally ':<root message id>'
+    to post inside that thread. Core calls this before falling back to the channel
+    directory, so a plugin can declare its own syntax (gateway/outbound/targets.py).
+    The two configured channels also answer to their display names, which is what
+    lets ``haven:#tasks`` work without anyone typing the code; an unrecognised name
+    returns None so the directory still gets its turn.
+    """
+    raw = str(target_ref or "").strip()
+    if not raw:
+        return None
+    match = _HAVEN_TARGET_RE.fullmatch(raw)
+    if match:
+        return match.group(1).lower(), (match.group(2) or None)
+    wanted = raw.lstrip("#").strip().lower()
+    if not wanted:
+        return None
+    for code_env, name_env in (("HAVEN_HOME_CHANNEL", "HAVEN_HOME_CHANNEL_NAME"),
+                               ("HAVEN_BOARD_CHANNEL", "HAVEN_BOARD_CHANNEL_NAME")):
+        code = str(_get_scoped_secret(code_env, "") or "").strip()
+        display = str(_get_scoped_secret(name_env, "") or "").strip().lstrip("#").lower()
+        if code and display and wanted == display:
+            return code.lower(), None
+    return None
 
 
 def check_haven_requirements() -> bool:
@@ -2402,6 +2434,9 @@ def register(ctx):
         allow_all_env="HAVEN_ALLOW_ALL_USERS",
         max_message_length=DEFAULT_REPLY_CHUNK,
         emoji="⬡",
+        # 'haven:3fe0474b', 'haven:3fe0474b:603' (post inside that thread) and the two
+        # configured channels by display name are this platform's own target syntax.
+        parse_target_ref_fn=_parse_haven_target_ref,
         pii_safe=False,
         allow_update_command=True,
         platform_hint=(
