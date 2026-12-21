@@ -194,6 +194,28 @@ def _truthy_extra(extra: dict, env: str, key: str, default: bool) -> bool:
 _HAVEN_TARGET_RE = re.compile(r"([0-9a-f]{8})(?::([0-9]+))?", re.IGNORECASE)
 
 
+def _target_env(name: str) -> str:
+    """A non-secret target key for send-target resolution.
+
+    The scoped env is authoritative, but a gateway process that started before a key
+    was added to the profile env file never sees it (only a fresh CLI process does),
+    so a name/code that was set after startup would refuse to resolve. Channel codes
+    and display names are not secrets, so the profile env file is a safe fallback.
+    """
+    value = _get_scoped_secret(name, "")
+    if value:
+        return str(value).strip()
+    for candidate in (Path.home() / ".hermes" / ".env",):
+        try:
+            for line in candidate.read_text(encoding="utf-8").splitlines():
+                key, sep, raw = line.partition("=")
+                if sep and key.strip() == name:
+                    return raw.strip().strip("'\"")
+        except (OSError, ValueError):
+            continue
+    return ""
+
+
 def _parse_haven_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str]]]:
     """Native Haven send targets: an 8-hex channel code, optionally ':<root message id>'
     to post inside that thread. Core calls this before falling back to the channel
@@ -216,8 +238,8 @@ def _parse_haven_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str
         return None
     for code_env, name_env in (("HAVEN_HOME_CHANNEL", "HAVEN_HOME_CHANNEL_NAME"),
                                ("HAVEN_BOARD_CHANNEL", "HAVEN_BOARD_CHANNEL_NAME")):
-        code = str(_get_scoped_secret(code_env, "") or "").strip()
-        display = str(_get_scoped_secret(name_env, "") or "").strip().lstrip("#").lower()
+        code = _target_env(code_env)
+        display = _target_env(name_env).lstrip("#").lower()
         if code and display and wanted == display:
             return code.lower(), thread
     return None
