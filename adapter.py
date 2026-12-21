@@ -987,7 +987,7 @@ class HavenAdapter(BasePlatformAdapter):
         if self.reactions_enabled and message_id.isdigit():
             # "I have this queued" mark on the turn we are about to answer; send()
             # swaps it for the answered mark. Bounded FIFO, one pending per chat.
-            await self._react(message_id, self.reaction_ack)
+            await self._react(message_id, self.reaction_ack, chat_id=channel_code)
             self._pending_ack[channel_code] = message_id
             while len(self._pending_ack) > 16:
                 self._pending_ack.pop(next(iter(self._pending_ack)), None)
@@ -1293,12 +1293,15 @@ class HavenAdapter(BasePlatformAdapter):
 
     # ── outbound ──────────────────────────────────────────────────────────────
 
-    async def _react(self, message_id: Optional[str], emoji: str, *, remove: bool = False) -> bool:
+    async def _react(self, message_id: Optional[str], emoji: str, *, remove: bool = False,
+                     chat_id: str = "") -> bool:
         """Put or take one of our reactions on a message in our channel.
 
         Cosmetic by design: every failure is logged at info level and swallowed,
         so a server without the route (404), a protected message (409) or a
-        rate-limit never disturbs the turn or the send that follows it.
+        rate-limit never disturbs the turn or the send that follows it. The
+        route requires the message to sit in the webhook's OWN channel, so a
+        board-channel message has to go out on the board token.
         """
         if not self.reactions_enabled or not emoji:
             return False
@@ -1306,7 +1309,9 @@ class HavenAdapter(BasePlatformAdapter):
             return False
         method = "DELETE" if remove else "POST"
         try:
-            await self._request(method, f"/api/webhooks/{self.token}/messages/{message_id}/reactions",
+            await self._request(method,
+                                f"/api/webhooks/{self._token_for(chat_id or self.home_channel)}"
+                                f"/messages/{message_id}/reactions",
                                 body={"emoji": emoji}, tries=1)
             return True
         except Exception as e:
@@ -1320,8 +1325,8 @@ class HavenAdapter(BasePlatformAdapter):
         if not mid:
             return
         if self.reaction_ack and self.reaction_ack != self.reaction_done:
-            await self._react(mid, self.reaction_ack, remove=True)
-        await self._react(mid, self.reaction_done)
+            await self._react(mid, self.reaction_ack, remove=True, chat_id=chat_id)
+        await self._react(mid, self.reaction_done, chat_id=chat_id)
 
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
