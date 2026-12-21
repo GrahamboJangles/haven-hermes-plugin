@@ -1017,8 +1017,16 @@ class HavenAdapter(BasePlatformAdapter):
         clarify_id = custom_id.split(":", 1)[1]
         values = interaction.get("values")
         fields = interaction.get("fields")
+        message_id = str(interaction.get("message_id") or "") or None
+        actor = self._tap_actor(interaction)
         try:
             from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
+            if actor:  # a stranger's click must not answer the agent's own question
+                from gateway.approval_actor import clarify_refusal, refusal_text
+                refused = clarify_refusal(clarify_id, actor, extra=self.config.extra)
+                if refused:
+                    await self._reply_notice(message_id, refusal_text(refused))
+                    return
             pending = get_pending(clarify_id)
             # Index alignment with send_clarify: the gateway stores choices RAW
             # (clarify_gateway.py _ClarifyEntry keeps list(choices) verbatim), so the
@@ -1089,6 +1097,14 @@ class HavenAdapter(BasePlatformAdapter):
             # The gate window passed with nobody answering: dim the buttons.
             await self._disable_card_buttons(entry[0], entry[1])
 
+    def _tap_actor(self, interaction: dict) -> Optional[str]:
+        """Who clicked a button, in the id space this adapter stamps on inbound events (the Haven
+        user FK; the username only when the payload carries no id). Core compares that value to the
+        card's recorded requester, so an id space mismatch would deny the legitimate clicker too."""
+        user = interaction.get("user") or {}
+        actor = str(user.get("id") or user.get("username") or "")
+        return actor or None
+
     async def _resolve_approval_click(self, interaction: dict) -> None:
         """A tap on an Approve/Deny button answers exactly the gate request that card
         showed (same ``appr:<approval_id>:<choice>`` grammar as Discord's cards)."""
@@ -1098,10 +1114,11 @@ class HavenAdapter(BasePlatformAdapter):
         _, approval_id, choice = parts
         if choice not in ("once", "session", "always", "approve", "deny"):
             return
-        session_key = self._approval_taps.pop(approval_id, "")
-        request_id = self._approval_requests.pop(approval_id, "")
-        user = interaction.get("user") or {}
-        actor = str(user.get("username") or user.get("id") or "") or None
+        # Read, never pop: a refused or stale tap must not consume the binding, or the card's own
+        # opener could no longer answer it (the FIFO bound already reclaims forgotten cards).
+        session_key = self._approval_taps.get(approval_id, "")
+        request_id = self._approval_requests.get(approval_id, "")
+        actor = self._tap_actor(interaction)
         message_id = str(interaction.get("message_id") or "") or None
         if not session_key:
             entry = self._approval_cards.pop(approval_id, None)
@@ -1111,8 +1128,19 @@ class HavenAdapter(BasePlatformAdapter):
                                      "That approval card is stale — run the command again if you still need it.")
             return
         try:
-            from approval import gate as approval_gate
-            count = approval_gate.resolve_gateway_approval_card(
+            if actor:  # an unidentified clicker cannot be checked; core still rechecks inside the settle
+                from gateway.approval_actor import approval_is_list_only, approval_refusal, refusal_text
+                refused = approval_refusal(session_key, actor, request_id=request_id,
+                                          extra=self.config.extra, choice=choice)
+                if refused:
+                    # Stay silent under approvals.approvers_only: in a peer-bot room a visible
+                    # refusal can itself become another bot's input. Otherwise name the opener — a
+                    # webhook bot has no DM channel, so the notice is threaded under the card.
+                    if not approval_is_list_only(session_key, request_id):
+                        await self._reply_notice(message_id, refusal_text(refused))
+                    return
+            from approval.gate import resolve_gateway_approval_card
+            count = resolve_gateway_approval_card(
                 session_key, choice, request_id,
                 actor_id=actor, extra=self.config.extra)
         except Exception:
@@ -1140,8 +1168,13 @@ class HavenAdapter(BasePlatformAdapter):
         _, choice, confirm_id = parts
         if choice not in ("once", "always", "cancel"):
             return
-        session_key = self._slash_confirm_state.pop(confirm_id, "")
+        # Read, never pop (see _resolve_approval_click), and check the clicker before anything else:
+        # unlike an exec-approval settle, ``resolve`` runs the pending handler with no authority check
+        # of its own, so without this gate any member of the channel could run this adapter's own
+        # command by tapping "Always Approve" on our card.
+        session_key = self._slash_confirm_state.get(confirm_id, "")
         message_id = str(interaction.get("message_id") or "") or None
+        actor = self._tap_actor(interaction)
         if not session_key:
             entry = self._confirm_cards.pop(confirm_id, None)
             await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
@@ -1149,8 +1182,15 @@ class HavenAdapter(BasePlatformAdapter):
             await self._reply_notice(message_id, "That confirmation has expired.")
             return
         try:
-            from approval import slash_confirm as slash_confirm_mod
-            result_text = await slash_confirm_mod.resolve(str(session_key), str(confirm_id), choice)
+            if actor:
+                from gateway.approval_actor import refusal_text, slash_confirm_refusal
+                refused = slash_confirm_refusal(str(session_key), str(confirm_id), actor,
+                                               extra=self.config.extra)
+                if refused:
+                    await self._reply_notice(message_id, refusal_text(refused))
+                    return
+            from approval.slash_confirm import resolve as resolve_slash_confirm
+            result_text = await resolve_slash_confirm(str(session_key), str(confirm_id), choice)
         except Exception:
             logger.warning("Haven: slash-confirm tap resolution failed", exc_info=True)
             return
