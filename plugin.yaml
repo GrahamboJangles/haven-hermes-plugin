@@ -72,3 +72,7 @@ optional_env:
     description: "Token of the webhook row bound to HAVEN_BOARD_CHANNEL (64-char hex, from a second webhook you create on that channel). Omit to keep every post on the main channel."
     prompt: "Board webhook token"
     password: true
+  - name: HAVEN_BOARD_CHANNEL_NAME
+    description: "Display name of the board channel, so 'haven:#<name>' resolves without typing the channel code (e.g. tasks)"
+    prompt: "Board channel display name"
+    password: false
