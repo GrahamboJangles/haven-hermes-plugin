@@ -92,6 +92,9 @@ Then set the env (Hermes `.env` or your gateway's environment — see `.env.exam
 | `HAVEN_BOT_NAME` | no | The webhook's display name (for mention matching) |
 | `HAVEN_REGISTER_COMMAND` | no | Slash command to register (default `ask`, empty disables) |
 | `HAVEN_INSECURE_TLS` | no | Skip TLS verification for self-signed LAN installs (default false) |
+| `HAVEN_REACTIONS` | no | Acknowledgment reactions: 👀 when a turn is queued, ✅ once our reply posts (default true; needs Haven's p20 bot-reaction route, degrades to none) |
+| `HAVEN_REACTION_ACK` | no | Queued-marker emoji (default 👀) |
+| `HAVEN_REACTION_DONE` | no | Answered-marker emoji (default ✅) |
 
 `HAVEN_ALLOWED_USERS` is the security gate: with no allowlist and no `HAVEN_ALLOW_ALL_USERS`, strangers in the channel are **not** trusted.
 
