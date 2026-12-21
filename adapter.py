@@ -2374,6 +2374,16 @@ def register(ctx):
         allow_all_env="HAVEN_ALLOW_ALL_USERS",
         max_message_length=DEFAULT_REPLY_CHUNK,
         emoji="⬡",
+        # Haven's webhook bot API can only POST new messages: it has no edit and no
+        # delete, so a status bubble posted on a long turn stays in the channel forever
+        # (core otherwise defaults interim/heartbeat lanes on for a plugin platform that
+        # declares no display_tier). The tool chips stay on; the three permanent-bubble
+        # lanes are declared off here so a stock install is quiet without per-user YAML.
+        display_overrides={
+            "interim_assistant_messages": False,
+            "long_running_notifications": False,
+            "busy_ack_detail": False,
+        },
         pii_safe=False,
         allow_update_command=True,
         platform_hint=(
