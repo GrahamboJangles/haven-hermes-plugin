@@ -195,25 +195,25 @@ _HAVEN_TARGET_RE = re.compile(r"([0-9a-f]{8})(?::([0-9]+))?", re.IGNORECASE)
 
 
 def _target_env(name: str) -> str:
-    """A non-secret target key for send-target resolution.
+    """Scoped env first, then the profile env file the gateway itself reads.
 
-    The scoped env is authoritative, but a gateway process that started before a key
-    was added to the profile env file never sees it (only a fresh CLI process does),
-    so a name/code that was set after startup would refuse to resolve. Channel codes
-    and display names are not secrets, so the profile env file is a safe fallback.
+    A gateway process that started before a key was added never sees it (only a
+    fresh out-of-process CLI does), so a board lane or channel name written after
+    startup would refuse to resolve until the gateway is restarted. HERMES_HOME is
+    the same profile root the gateway uses for its own state (see _adapter_state_path),
+    so its .env is a faithful source; the scoped env still wins when present.
     """
     value = _get_scoped_secret(name, "")
     if value:
         return str(value).strip()
-    for candidate in (Path.home() / ".hermes" / ".env",):
-        try:
-            for line in candidate.read_text(encoding="utf-8").splitlines():
-                key, sep, raw = line.partition("=")
-                if sep and key.strip() == name:
-                    return raw.strip().strip("'\"")
-        except (OSError, ValueError):
-            continue
-    return ""
+    root = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    try:
+        for line in (Path(root) / ".env").read_text(encoding="utf-8").splitlines():
+            key, sep, raw = line.partition("=")
+            if sep and key.strip() == name:
+                return raw.strip().strip("'\"")
+    except (OSError, ValueError):
+        return ""
 
 
 def _parse_haven_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str]]]:
@@ -416,8 +416,10 @@ class HavenAdapter(BasePlatformAdapter):
         # channel's code, HAVEN_BOARD_TOKEN the row's token; where both are set, sends,
         # reactions and handoff seeds aimed at that channel use the board token, and
         # every other channel behaves exactly as before.
-        self.board_channel = str(_env_or_extra(extra, "HAVEN_BOARD_CHANNEL", "board_channel") or "").strip()
-        self.board_token = str(_env_or_extra(extra, "HAVEN_BOARD_TOKEN", "board_token") or "").strip()
+        self.board_channel = (_target_env("HAVEN_BOARD_CHANNEL")
+                              or str(extra.get("board_channel") or "")).strip()
+        self.board_token = (_target_env("HAVEN_BOARD_TOKEN")
+                            or str(extra.get("board_token") or "")).strip()
         # Bot-to-bot chain legs per channel. Haven refuses a webhook POST whose
         # X-Haven-Chain header exceeds depth 3 (server.js:1728), but nothing on the
         # server side propagates that depth into the callback it fires, so a client
@@ -2313,8 +2315,10 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
         return send_error("HAVEN_TOKEN and HAVEN_BASE_URL must be configured")
     # Same one-channel-per-token rule as the live adapter: a post aimed at the
     # board channel goes out on the board row's token.
-    _board_channel = str(_env_or_extra(extra, "HAVEN_BOARD_CHANNEL", "board_channel") or "").strip()
-    _board_token = str(_env_or_extra(extra, "HAVEN_BOARD_TOKEN", "board_token") or "").strip()
+    _board_channel = (_target_env("HAVEN_BOARD_CHANNEL")
+                      or str(extra.get("board_channel") or "")).strip()
+    _board_token = (_target_env("HAVEN_BOARD_TOKEN")
+                    or str(extra.get("board_token") or "")).strip()
     if _board_channel and _board_token and str(chat_id) == _board_channel:
         token = _board_token
     media: list[str] = []
