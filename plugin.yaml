@@ -83,4 +83,7 @@ optional_env:
   - name: HAVEN_REACTION_DONE
     description: "Emoji that replaces the queued marker once our reply has posted (default ✅)"
     prompt: "Answered marker emoji"
+  - name: HAVEN_BOARD_CHANNEL_NAME
+    description: "Display name of the board channel, so 'haven:#<name>' resolves without typing the channel code (e.g. tasks)"
+    prompt: "Board channel display name"
     password: false
