@@ -72,3 +72,15 @@ optional_env:
     description: "Token of the webhook row bound to HAVEN_BOARD_CHANNEL (64-char hex, from a second webhook you create on that channel). Omit to keep every post on the main channel."
     prompt: "Board webhook token"
     password: true
+  - name: HAVEN_REACTIONS
+    description: "Put acknowledgment reactions on the message being answered: the ack emoji when the turn is queued, the done emoji after our reply posts. Needs Haven's bot-reaction route (collab patch p20: POST/DELETE /api/webhooks/<token>/messages/<id>/reactions); a server without it answers 404 and the adapter simply posts no reactions. Default true."
+    prompt: "Use acknowledgment reactions? (true/false)"
+    password: false
+  - name: HAVEN_REACTION_ACK
+    description: "Emoji stamped on a message this agent has queued a turn to answer (default 👀)"
+    prompt: "Queued marker emoji"
+    password: false
+  - name: HAVEN_REACTION_DONE
+    description: "Emoji that replaces the queued marker once our reply has posted (default ✅)"
+    prompt: "Answered marker emoji"
+    password: false

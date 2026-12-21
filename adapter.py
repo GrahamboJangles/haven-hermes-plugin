@@ -368,6 +368,15 @@ class HavenAdapter(BasePlatformAdapter):
         # therefore tracks its own legs: a human-origin turn resets to 1, a webhook
         # author raises it, and posts echo it so the cap finally bites.
         self._chain_legs: dict[str, int] = {}
+        # Acknowledgment reactions (needs Haven's bot-reaction route:
+        # POST/DELETE /api/webhooks/<token>/messages/<id>/reactions, collab patch
+        # p20). A turn we are about to answer gets reaction_ack on it when it is
+        # queued, and ack is swapped for reaction_done once our reply has posted.
+        # A server without the route answers 404; every failure is cosmetic and
+        # swallowed, so the behaviour degrades to "no reactions".
+        self.reactions_enabled = _truthy_extra(extra, "HAVEN_REACTIONS", "reactions_enabled", True)
+        self.reaction_ack = str(_env_or_extra(extra, "HAVEN_REACTION_ACK", "reaction_ack") or "👀")
+        self.reaction_done = str(_env_or_extra(extra, "HAVEN_REACTION_DONE", "reaction_done") or "✅")
         # P3: shared-channel command guard. Defaults ON — a channel hosting a second
         # webhook must not let either agent answer a slash command aimed at the other.
         self.require_command_mention = _truthy_extra(
@@ -381,6 +390,9 @@ class HavenAdapter(BasePlatformAdapter):
         self._dedup = MessageDeduplicator()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._sent_ids: deque = deque(maxlen=500)  # message ids we posted (reply-to mention gate)
+        # chat -> inbound message id still awaiting its done mark (bounded FIFO;
+        # a turn that never posts a reply leaves the ack in place as "queued").
+        self._pending_ack: dict[str, str] = {}
         self._channel_names: dict[str, str] = {}
         self._foreign_webhooks: dict[str, set] = {}  # channel -> lowercased webhook authors seen
         self._state_path: Path = _adapter_state_path()
@@ -972,6 +984,13 @@ class HavenAdapter(BasePlatformAdapter):
             reply_to_message_id=reply_to_val,
         )
         logger.info("Haven: %d chars from %s in %s", len(text), hash_for_log(user_id), hash_for_log(channel_code))
+        if self.reactions_enabled and message_id.isdigit():
+            # "I have this queued" mark on the turn we are about to answer; send()
+            # swaps it for the answered mark. Bounded FIFO, one pending per chat.
+            await self._react(message_id, self.reaction_ack)
+            self._pending_ack[channel_code] = message_id
+            while len(self._pending_ack) > 16:
+                self._pending_ack.pop(next(iter(self._pending_ack)), None)
         await self.handle_message(message_event)
 
     async def _handle_command_event(self, payload: dict) -> None:
@@ -1274,6 +1293,36 @@ class HavenAdapter(BasePlatformAdapter):
 
     # ── outbound ──────────────────────────────────────────────────────────────
 
+    async def _react(self, message_id: Optional[str], emoji: str, *, remove: bool = False) -> bool:
+        """Put or take one of our reactions on a message in our channel.
+
+        Cosmetic by design: every failure is logged at info level and swallowed,
+        so a server without the route (404), a protected message (409) or a
+        rate-limit never disturbs the turn or the send that follows it.
+        """
+        if not self.reactions_enabled or not emoji:
+            return False
+        if not str(message_id or "").isdigit():
+            return False
+        method = "DELETE" if remove else "POST"
+        try:
+            await self._request(method, f"/api/webhooks/{self.token}/messages/{message_id}/reactions",
+                                body={"emoji": emoji}, tries=1)
+            return True
+        except Exception as e:
+            logger.info("Haven: reaction %s %s on message %s skipped (%s)",
+                        "remove" if remove else "add", emoji, message_id, str(e)[:120])
+            return False
+
+    async def _swap_ack(self, chat_id: str) -> None:
+        """Queued-read mark -> answered mark for the turn this send answers."""
+        mid = self._pending_ack.pop(str(chat_id), None)
+        if not mid:
+            return
+        if self.reaction_ack and self.reaction_ack != self.reaction_done:
+            await self._react(mid, self.reaction_ack, remove=True)
+        await self._react(mid, self.reaction_done)
+
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if _degenerate_content(content):
@@ -1320,6 +1369,7 @@ class HavenAdapter(BasePlatformAdapter):
                 self._sent_ids.append(last_id)
                 self._save_persisted_state()
             await asyncio.sleep(2.1)  # stay inside Haven's 30 req/min webhook budget
+        await self._swap_ack(chat_id)
         return SendResult(success=True, message_id=last_id)
 
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
@@ -2402,6 +2452,16 @@ def register(ctx):
         allow_all_env="HAVEN_ALLOW_ALL_USERS",
         max_message_length=DEFAULT_REPLY_CHUNK,
         emoji="⬡",
+        # Haven's webhook bot API can only POST new messages: it has no edit and no
+        # delete, so a status bubble posted on a long turn stays in the channel forever
+        # (core otherwise defaults interim/heartbeat lanes on for a plugin platform that
+        # declares no display_tier). The tool chips stay on; the three permanent-bubble
+        # lanes are declared off here so a stock install is quiet without per-user YAML.
+        display_overrides={
+            "interim_assistant_messages": False,
+            "long_running_notifications": False,
+            "busy_ack_detail": False,
+        },
         pii_safe=False,
         allow_update_command=True,
         platform_hint=(
