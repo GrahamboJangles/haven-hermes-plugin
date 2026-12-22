@@ -20,13 +20,24 @@ The adapter follows the Hermes gateway's card grammar so the runner's interactiv
 render natively on Haven (components are Discord-shaped; Haven 4.31.0 accepts them as-is):
 
 - **Exec approvals:** `send_exec_approval` renders Approve/Deny button cards
-  (`appr:<approval_id>:<choice>` custom ids). A tap resolves through
+  (`appr:<approval_id>:<choice>` custom ids). The tap is checked with the public helper
+  `gateway.approval_actor.approval_refusal`, then settles through
   `approval.gate.resolve_gateway_approval_card` with the card's own request id — fail-closed
   when the card is stale or the wait already timed out. Cards show the whole command
   (base's Deny-only rule until then) and stay under Haven's 4000-char cap via `_EA_CARD_CAP`.
 - **Slash confirms** (`/reload mcp` …): Approve Once / Always Approve / Cancel buttons
-  (`sc:<choice>:<confirm_id>`), resolved via `approval.slash_confirm.resolve`.
-- **Clarify:** dropdown picks (`cl:<clarify_id>`) — already shipped.
+  (`sc:<choice>:<confirm_id>`): the clicker is checked with
+  `gateway.approval_actor.slash_confirm_refusal` **before** `approval.slash_confirm.resolve`
+  runs the pending handler — `resolve` authorizes nobody itself, so without that gate any
+  member of the channel could run our command by tapping "Always Approve".
+- **Clarify:** dropdown picks (`cl:<clarify_id>`) — gated by
+  `gateway.approval_actor.clarify_refusal`.
+- **Only the card's opener may answer.** Every tap is compared to the authority core recorded
+  for that prompt; the clicker id is the Haven user FK, the same value inbound events carry.
+  A stranger's click gets "Only <opener> can answer this approval." threaded under the card
+  and **consumes nothing** — the card stays live for its opener. Under `approvals.approvers_only`
+  the refusal is silent, because in a peer-bot room a visible refusal can itself become another
+  bot's input; a webhook bot has no DM channel, so notices are threaded replies.
 - **Reactions (👀 ack / ✅ done):** not possible from a webhook bot — Haven's `add-reaction`
   is socket-only for logged-in accounts and the webhook REST has no reaction route.
   Tracked as an issue upstream-side; see `docs/issues`.
@@ -95,6 +106,12 @@ Post on the channel → the listener should log an event → the bot posts a rep
 - **HMAC accepts both shapes:** message callbacks sign `sha256=<hex>`, slash-command callbacks send a bare hex digest.
 - **Human @-mention doesn't wake a webhook listener:** Haven never fires callbacks for messages authored by the webhook's `created_by` user. If you need that, create a second webhook row with a different `created_by` and `PATCH` its `webhook_secret` to match — the adapter verifies one single `HAVEN_CALLBACK_SECRET`.
 - **Outbound posts don't update `last_delivery_*`** in Haven's webhook DB row — that field only tracks inbound deliveries. Outbound success shows as a `messages` row with `is_webhook=1`.
+- **Platform adapters are in-process by design** (the validator's ◇ note for `kind: platform`: they
+  run on the gateway's event loop). This adapter keeps nothing blocking on that loop: the HMAC'd
+  HTTP listener is its own daemon thread, outbound posts use `httpx.AsyncClient`, callbacks hop
+  back through `asyncio.run_coroutine_threadsafe`, and inbound handler errors are logged rather
+  than allowed to escape (`_schedule` / `_dispatch`). Keep it that way — a blocking call in an
+  adapter coroutine stalls the whole gateway, not just this bot.
 
 ## Testing inbound without a human
 
