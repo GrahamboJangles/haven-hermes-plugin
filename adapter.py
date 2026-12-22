@@ -87,6 +87,7 @@ logger = logging.getLogger(__name__)
 MAX_MESSAGE_LENGTH = 4000  # Haven webhook content cap
 _HAVEN_WIRE_CAP = MAX_MESSAGE_LENGTH  # alias mirrored onto the adapter class (core reads the CLASS attr)
 DEFAULT_REPLY_CHUNK = 2400  # our chunk size: comfortably under the server cap
+_WEBHOOK_MIN_GAP = 2.1  # 30 req/min webhook lane -> shared pacing floor
 
 
 # Markdown-link URL passthrough (Discord _format_discord_markdown_link parity): chars quote()
@@ -359,6 +360,16 @@ class HavenAdapter(BasePlatformAdapter):
         # Self-hosted Haven servers ship a self-signed cert (see Haven's own GUIDE.md), so the
         # TLS probe fails by default on LAN installs. Opt in explicitly; never default-on.
         self.insecure_tls = _truthy_extra(extra, "HAVEN_INSECURE_TLS", "insecure_tls", False)
+        # Reaction conventions shared with the other Haven agent (same knob names so
+        # both adapters speak the same language). The p20 route in webhookEdit.js
+        # serves POST/DELETE /api/webhooks/<token>/messages/<id>/reactions.
+        # 👀 marks the message that woke this agent ("queued"); when a reply lands
+        # the eyes are swapped for ✅ on the same source message, so eyes that stay
+        # behind are the visible "this turn needs a look" signal.
+        self.reactions_on = _truthy_extra(extra, "HAVEN_REACTIONS", "reactions", True)
+        self.reaction_ack = str(_env_or_extra(extra, "HAVEN_REACTION_ACK", "reaction_ack", "👀") or "👀")
+        self.reaction_done = str(_env_or_extra(extra, "HAVEN_REACTION_DONE", "reaction_done", "✅") or "✅")
+        self._reacted: dict[str, str] = {}  # message_id -> ack emoji stamped (bounded)
         self.max_message_length = int(extra.get("max_message_length") or DEFAULT_REPLY_CHUNK)
         self._client: Optional[Any] = None
         self._server: Optional[HavenCallbackServer] = None
@@ -386,6 +397,7 @@ class HavenAdapter(BasePlatformAdapter):
         self._update_prompt_id: Optional[str] = None
         self._update_card: Optional[tuple] = None     # (card msg, buttons) for dimming
         self._expiry_tasks: set = set()               # keep asyncio task refs alive
+        self._next_webhook_at = 0.0                   # shared webhook-lane deadline (fix #5)
         try:
             self._card_expiry_s = max(60.0, float(os.environ.get("HAVEN_CARD_EXPIRY_S", "1830")))
         except ValueError:
@@ -456,12 +468,21 @@ class HavenAdapter(BasePlatformAdapter):
                 last_error = str(e)[:120]
                 logger.info("Haven: server %s unreachable (%s); trying configured fallback", base_url, last_error)
         if not connected:
+            # 2026-12-19 fix #4: nothing answered -> release client + platform
+            # lock before the retryable failure.
+            await self._close_client_quietly()
+            with contextlib.suppress(Exception):
+                self._release_platform_lock()
             return self._fail("connect_failed", f"All Haven servers unreachable: {last_error}", retryable=True)
         self._loop = asyncio.get_running_loop()
         try:
             self._server = HavenCallbackServer(self, self.callback_bind, self.callback_path)
             self._server.start()
         except OSError as e:
+            # fix #4: listener bind failure cleans client + lock too.
+            await self._close_client_quietly()
+            with contextlib.suppress(Exception):
+                self._release_platform_lock()
             return self._fail("listener_failed", f"Haven callback listener could not bind {self.callback_bind}: {e}", retryable=False)
         if self.register_command:
             await self._register_command()
@@ -486,6 +507,13 @@ class HavenAdapter(BasePlatformAdapter):
         if self._server is not None:
             self._server.stop()
             self._server = None
+        await self._close_client_quietly()
+
+    async def _close_client_quietly(self) -> None:
+        """2026-12-19 fix #4: one idempotent AsyncClient teardown shared by
+        disconnect() and every connect-failure path, so failed connects stop
+        leaking an open client (and its pool/TCP state) across reconnect loops.
+        Clears the ref so a later _request keeps the fail-fast contract."""
         if self._client is not None:
             with contextlib.suppress(Exception):
                 await self._client.aclose()
@@ -575,6 +603,13 @@ class HavenAdapter(BasePlatformAdapter):
         url = f"{self.base_url}{path}"
         tried = 0
         for attempt in range(tries + 1):
+            # 2026-12-19 fix #5: shared webhook-lane rate limiter. Every
+            # webhook-lane request queues behind one shared deadline instead
+            # of scattered fixed sleeps at call sites.
+            if path.startswith("/api/webhooks"):
+                _wait_left = self._next_webhook_at - time.monotonic()
+                if _wait_left > 0:
+                    await asyncio.sleep(_wait_left)
             kwargs: dict[str, Any] = {}
             if multipart is not None:
                 kwargs["files"] = multipart
@@ -583,7 +618,24 @@ class HavenAdapter(BasePlatformAdapter):
             try:
                 response = await self._client.request(method, url, **kwargs)
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout,
-                    httpx.DNSTimeout, httpx.RemoteProtocolError) as e:
+                    httpx.WriteTimeout, httpx.PoolTimeout,
+                    httpx.RemoteProtocolError) as e:
+                # 2026-12-19 fix #1: httpx 0.28.1 has no DNSTimeout — the old
+                # entry made the except clause itself raise AttributeError for
+                # any exception past the first three tuple names, so fallback
+                # rotation and the clean RuntimeError contract never ran.
+                # Fix #2 (duplicate prevention): post-send failures mean the
+                # request bytes already left the client and MAY have been
+                # delivered server-side; re-POSTing on a fallback server risks
+                # a twin message. Pre-send failures (Connect*/PoolTimeout)
+                # carried no bytes, so rotation stays safe there; GETs are
+                # side-effect free.
+                if isinstance(e, (httpx.ReadTimeout, httpx.WriteTimeout,
+                                  httpx.RemoteProtocolError)) and method != "GET":
+                    raise RuntimeError(
+                        f"post-send transport failure: {e} "
+                        "(delivery may have landed; not retrying to avoid duplicate)"
+                    ) from e
                 if tried < len(self._servers) - 1 and len(self._servers) > 1:
                     self._active = (self._active + 1) % len(self._servers)
                     for _k, _v in zip(("token", "base_url", "callback_secret"),
@@ -594,6 +646,10 @@ class HavenAdapter(BasePlatformAdapter):
                     logger.info("Haven: transport failure on %s; retrying on fallback server", url)
                     continue
                 raise RuntimeError(f"transport failure: {e}") from e
+            # fix #5 bookkeeping: each lane attempt consumes one budget slot.
+            if path.startswith("/api/webhooks"):
+                self._next_webhook_at = max(self._next_webhook_at,
+                                            time.monotonic() + _WEBHOOK_MIN_GAP)
             if response.status_code == 429:  # Haven: 30 webhook requests per minute
                 if attempt >= tries:
                     raise RuntimeError("rate limited (30 requests/minute per IP)")
@@ -602,6 +658,10 @@ class HavenAdapter(BasePlatformAdapter):
                     wait = float(retry_after) if retry_after else 2.5
                 except (TypeError, ValueError):
                     wait = 2.5
+                # fix #5: a Retry-After moves the SHARED deadline, so every
+                # lane request (not just this retry) waits for the window.
+                self._next_webhook_at = max(self._next_webhook_at,
+                                            time.monotonic() + wait)
                 await asyncio.sleep(min(max(wait, 2.5) * (attempt + 1), 30.0))
                 continue
             if response.status_code >= 400:
@@ -925,6 +985,14 @@ class HavenAdapter(BasePlatformAdapter):
             reply_to_message_id=reply_to_val,
         )
         logger.info("Haven: %d chars from %s in %s", len(text), hash_for_log(user_id), hash_for_log(channel_code))
+        if self.reactions_on and message_id and self.reaction_ack:
+            # Queued marker on the message that woke us: when our reply lands,
+            # send() swaps it for the done marker; eyes left behind mean the turn
+            # died or timed out — the shared "needs a look" signal.
+            if await self._set_reaction(message_id, self.reaction_ack):
+                self._reacted[message_id] = self.reaction_ack
+                while len(self._reacted) > 300:
+                    self._reacted.pop(next(iter(self._reacted)))
         await self.handle_message(message_event)
 
     async def _handle_command_event(self, payload: dict) -> None:
@@ -1017,8 +1085,16 @@ class HavenAdapter(BasePlatformAdapter):
         clarify_id = custom_id.split(":", 1)[1]
         values = interaction.get("values")
         fields = interaction.get("fields")
+        message_id = str(interaction.get("message_id") or "") or None
+        actor = self._tap_actor(interaction)
         try:
             from tools.clarify_gateway import get_pending, mark_awaiting_text, resolve_gateway_clarify
+            if actor:  # a stranger's click must not answer the agent's own question
+                from gateway.approval_actor import clarify_refusal, refusal_text
+                refused = clarify_refusal(clarify_id, actor, extra=self.config.extra)
+                if refused:
+                    await self._reply_notice(message_id, refusal_text(refused))
+                    return
             pending = get_pending(clarify_id)
             # Index alignment with send_clarify: the gateway stores choices RAW
             # (clarify_gateway.py _ClarifyEntry keeps list(choices) verbatim), so the
@@ -1089,6 +1165,14 @@ class HavenAdapter(BasePlatformAdapter):
             # The gate window passed with nobody answering: dim the buttons.
             await self._disable_card_buttons(entry[0], entry[1])
 
+    def _tap_actor(self, interaction: dict) -> Optional[str]:
+        """Who clicked a button, in the id space this adapter stamps on inbound events (the Haven
+        user FK; the username only when the payload carries no id). Core compares that value to the
+        card's recorded requester, so an id space mismatch would deny the legitimate clicker too."""
+        user = interaction.get("user") or {}
+        actor = str(user.get("id") or user.get("username") or "")
+        return actor or None
+
     async def _resolve_approval_click(self, interaction: dict) -> None:
         """A tap on an Approve/Deny button answers exactly the gate request that card
         showed (same ``appr:<approval_id>:<choice>`` grammar as Discord's cards)."""
@@ -1098,10 +1182,11 @@ class HavenAdapter(BasePlatformAdapter):
         _, approval_id, choice = parts
         if choice not in ("once", "session", "always", "approve", "deny"):
             return
-        session_key = self._approval_taps.pop(approval_id, "")
-        request_id = self._approval_requests.pop(approval_id, "")
-        user = interaction.get("user") or {}
-        actor = str(user.get("username") or user.get("id") or "") or None
+        # Read, never pop: a refused or stale tap must not consume the binding, or the card's own
+        # opener could no longer answer it (the FIFO bound already reclaims forgotten cards).
+        session_key = self._approval_taps.get(approval_id, "")
+        request_id = self._approval_requests.get(approval_id, "")
+        actor = self._tap_actor(interaction)
         message_id = str(interaction.get("message_id") or "") or None
         if not session_key:
             entry = self._approval_cards.pop(approval_id, None)
@@ -1111,8 +1196,19 @@ class HavenAdapter(BasePlatformAdapter):
                                      "That approval card is stale — run the command again if you still need it.")
             return
         try:
-            from approval import gate as approval_gate
-            count = approval_gate.resolve_gateway_approval_card(
+            if actor:  # an unidentified clicker cannot be checked; core still rechecks inside the settle
+                from gateway.approval_actor import approval_is_list_only, approval_refusal, refusal_text
+                refused = approval_refusal(session_key, actor, request_id=request_id,
+                                          extra=self.config.extra, choice=choice)
+                if refused:
+                    # Stay silent under approvals.approvers_only: in a peer-bot room a visible
+                    # refusal can itself become another bot's input. Otherwise name the opener — a
+                    # webhook bot has no DM channel, so the notice is threaded under the card.
+                    if not approval_is_list_only(session_key, request_id):
+                        await self._reply_notice(message_id, refusal_text(refused))
+                    return
+            from approval.gate import resolve_gateway_approval_card
+            count = resolve_gateway_approval_card(
                 session_key, choice, request_id,
                 actor_id=actor, extra=self.config.extra)
         except Exception:
@@ -1140,8 +1236,13 @@ class HavenAdapter(BasePlatformAdapter):
         _, choice, confirm_id = parts
         if choice not in ("once", "always", "cancel"):
             return
-        session_key = self._slash_confirm_state.pop(confirm_id, "")
+        # Read, never pop (see _resolve_approval_click), and check the clicker before anything else:
+        # unlike an exec-approval settle, ``resolve`` runs the pending handler with no authority check
+        # of its own, so without this gate any member of the channel could run this adapter's own
+        # command by tapping "Always Approve" on our card.
+        session_key = self._slash_confirm_state.get(confirm_id, "")
         message_id = str(interaction.get("message_id") or "") or None
+        actor = self._tap_actor(interaction)
         if not session_key:
             entry = self._confirm_cards.pop(confirm_id, None)
             await self._disable_card_buttons(message_id or (entry[0] if entry else ""),
@@ -1149,8 +1250,15 @@ class HavenAdapter(BasePlatformAdapter):
             await self._reply_notice(message_id, "That confirmation has expired.")
             return
         try:
-            from approval import slash_confirm as slash_confirm_mod
-            result_text = await slash_confirm_mod.resolve(str(session_key), str(confirm_id), choice)
+            if actor:
+                from gateway.approval_actor import refusal_text, slash_confirm_refusal
+                refused = slash_confirm_refusal(str(session_key), str(confirm_id), actor,
+                                               extra=self.config.extra)
+                if refused:
+                    await self._reply_notice(message_id, refusal_text(refused))
+                    return
+            from approval.slash_confirm import resolve as resolve_slash_confirm
+            result_text = await resolve_slash_confirm(str(session_key), str(confirm_id), choice)
         except Exception:
             logger.warning("Haven: slash-confirm tap resolution failed", exc_info=True)
             return
@@ -1187,6 +1295,20 @@ class HavenAdapter(BasePlatformAdapter):
 
     # ── outbound ──────────────────────────────────────────────────────────────
 
+    async def _set_reaction(self, message_id: str, emoji: str, *, remove: bool = False) -> bool:
+        """POST/DELETE a reaction on a message via the p20 webhookEdit route.
+        Never fatal: a failed marker must not eat the turn that woke."""
+        if not self.reactions_on or not message_id or not emoji:
+            return False
+        method = "DELETE" if remove else "POST"
+        try:
+            await self._request(method, f"/api/webhooks/{self.token}/messages/{message_id}/reactions",
+                                body={"emoji": emoji}, tries=1)
+            return True
+        except Exception as e:
+            logger.warning("Haven reaction %s on %s failed: %s", emoji, message_id, e)
+            return False
+
     async def send(self, chat_id: str, content: str, reply_to: Optional[str] = None,
                    metadata: Optional[dict[str, Any]] = None) -> SendResult:
         if _degenerate_content(content):
@@ -1207,7 +1329,16 @@ class HavenAdapter(BasePlatformAdapter):
             if last_id:
                 self._sent_ids.append(last_id)
                 self._save_persisted_state()
-            await asyncio.sleep(2.1)  # stay inside Haven's 30 req/min webhook budget
+            # 2026-12-19 fix #5: fixed gap removed — _request paces every
+            # webhook-lane request through the shared _next_webhook_at deadline.
+        if reply_to and reply_to in self._reacted:
+            # A reply landed for a message we had marked: swap eyes for the
+            # done marker on the SOURCE message, not the reply — the source is
+            # where the channel scan looks.
+            ack = self._reacted.pop(reply_to)
+            if ack != self.reaction_done:
+                await self._set_reaction(reply_to, ack, remove=True)
+            await self._set_reaction(reply_to, self.reaction_done)
         return SendResult(success=True, message_id=last_id)
 
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
@@ -2029,7 +2160,8 @@ class HavenAdapter(BasePlatformAdapter):
                 self._save_persisted_state()
                 prev_id = new_id
             delivered += 1
-            await asyncio.sleep(2.1)  # stay inside Haven's 30 req/min webhook budget
+            # 2026-12-19 fix #5: fixed gap removed — _request paces every
+            # webhook-lane request through the shared _next_webhook_at deadline.
         last_id = continuation_ids[-1] if continuation_ids else str(message_id)
         return SendResult(success=True, message_id=last_id,
                           continuation_message_ids=tuple(continuation_ids),
@@ -2086,7 +2218,10 @@ class HavenAdapter(BasePlatformAdapter):
         # (server.js:1754 measures with JS string.length, surrogate pairs = 2). Codepoint
         # math (len) undercounts astral text (emoji), letting astral-heavy replies build
         # over-cap chunks the server 400s and the reply then silently drops.
-        paragraphs = [p for p in content.split("\n") if p.strip()]
+        # 2026-12-19 fix #6 (low): preserve blank lines. The old comprehension
+        # dropped every empty line and rejoined with "\n", collapsing paragraph
+        # breaks. Pack ALL lines; strip blank runs only at chunk EDGES.
+        paragraphs = content.split("\n")
         chunks: list[str] = []
         current = ""
         for paragraph in paragraphs:
@@ -2107,6 +2242,8 @@ class HavenAdapter(BasePlatformAdapter):
                 current = candidate
         if current:
             chunks.append(current)
+        chunks = [c.strip("\n") for c in chunks]
+        chunks = [c for c in chunks if c]
         return chunks or [_utf16_take(content, limit)[0]]
 
     def format_tool_preview(self, preview) -> str:
