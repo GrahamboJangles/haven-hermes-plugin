@@ -38,8 +38,9 @@ render natively on Haven (components are Discord-shaped; Haven 4.31.0 accepts th
   and **consumes nothing** — the card stays live for its opener. Under `approvals.approvers_only`
   the refusal is silent, because in a peer-bot room a visible refusal can itself become another
   bot's input; a webhook bot has no DM channel, so notices are threaded replies.
-- **Reactions (👀 ack / ✅ done):** not possible from a webhook bot — Haven's `add-reaction`
-  is socket-only for logged-in accounts and the webhook REST has no reaction route.
+- **Reactions (👀 ack / ✅ done):** via the p20 collab-patch bot-reaction route
+(`POST/DELETE /api/webhooks/<token>/messages/<id>/reactions`). Stock Haven has no such route
+for webhook bots — on a stock server the adapter posts no reactions and simply degrades.
   Tracked as an issue upstream-side; see `docs/issues`.
 
 ## Layout
@@ -92,6 +93,9 @@ Then set the env (Hermes `.env` or your gateway's environment — see `.env.exam
 | `HAVEN_BOT_NAME` | no | The webhook's display name (for mention matching) |
 | `HAVEN_REGISTER_COMMAND` | no | Slash command to register (default `ask`, empty disables) |
 | `HAVEN_INSECURE_TLS` | no | Skip TLS verification for self-signed LAN installs (default false) |
+| `HAVEN_REACTIONS` | no | Acknowledgment reactions: 👀 when a turn is queued, ✅ once our reply posts (default true; needs Haven's p20 bot-reaction route, degrades to none) |
+| `HAVEN_REACTION_ACK` | no | Queued-marker emoji (default 👀) |
+| `HAVEN_REACTION_DONE` | no | Answered-marker emoji (default ✅) |
 
 `HAVEN_ALLOWED_USERS` is the security gate: with no allowlist and no `HAVEN_ALLOW_ALL_USERS`, strangers in the channel are **not** trusted.
 

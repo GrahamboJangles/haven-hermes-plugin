@@ -2563,6 +2563,16 @@ def register(ctx):
         # 'haven:3fe0474b', 'haven:3fe0474b:603' (post inside that thread) and the two
         # configured channels by display name are this platform's own target syntax.
         parse_target_ref_fn=_parse_haven_target_ref,
+        # Haven's webhook bot API can only POST new messages: it has no edit and no
+        # delete, so a status bubble posted on a long turn stays in the channel forever
+        # (core otherwise defaults interim/heartbeat lanes on for a plugin platform that
+        # declares no display_tier). The tool chips stay on; the three permanent-bubble
+        # lanes are declared off here so a stock install is quiet without per-user YAML.
+        display_overrides={
+            "interim_assistant_messages": False,
+            "long_running_notifications": False,
+            "busy_ack_detail": False,
+        },
         pii_safe=False,
         allow_update_command=True,
         platform_hint=(

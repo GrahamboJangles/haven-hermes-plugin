@@ -64,6 +64,18 @@ optional_env:
     description: "Skip TLS verification for HAVEN_BASE_URL (needed when the Haven server uses its self-signed cert, e.g. a LAN https://192.168.x.x:3000 install). Default false."
     prompt: "Skip TLS verification? (true/false)"
     password: false
+  - name: HAVEN_REACTIONS
+    description: "Put acknowledgment reactions on the message being answered: the ack emoji when the turn is queued, the done emoji after our reply posts. Needs Haven's bot-reaction route (collab patch p20: POST/DELETE /api/webhooks/<token>/messages/<id>/reactions); a server without it answers 404 and the adapter simply posts no reactions. Default true."
+    prompt: "Use acknowledgment reactions? (true/false)"
+    password: false
+  - name: HAVEN_REACTION_ACK
+    description: "Emoji stamped on a message this agent has queued a turn to answer (default 👀)"
+    prompt: "Queued marker emoji"
+    password: false
+  - name: HAVEN_REACTION_DONE
+    description: "Emoji that replaces the queued marker once our reply has posted (default ✅)"
+    prompt: "Answered marker emoji"
+    password: false
   - name: HAVEN_BOARD_CHANNEL
     description: "Channel code of a second channel this bot is allowed to post into (a task board, for example). Haven binds one channel per webhook token, so this names the channel whose posts go out on HAVEN_BOARD_TOKEN."
     prompt: "Board channel code (or empty to disable)"
