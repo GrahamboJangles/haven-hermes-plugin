@@ -174,6 +174,9 @@ _ENV_SPEC = (
     ("HAVEN_CALLBACK_PATH", "callback_path", None),
     ("HAVEN_BOT_NAME", "bot_name", None),
     ("HAVEN_REGISTER_COMMAND", "register_command", None),
+    ("HAVEN_BOARD_CHANNEL", "board_channel", None),
+    ("HAVEN_BOARD_TOKEN", "board_token", None),
+    ("HAVEN_BOARD_CHANNEL_NAME", "board_channel_name", None),
 )
 
 
@@ -187,6 +190,60 @@ def _truthy_extra(extra: dict, env: str, key: str, default: bool) -> bool:
     if raw:
         return str(raw).lower() in _TRUTHY
     return bool(extra.get(key, default))
+
+
+_HAVEN_TARGET_RE = re.compile(r"([0-9a-f]{8})(?::([0-9]+))?", re.IGNORECASE)
+
+
+def _target_env(name: str) -> str:
+    """Scoped env first, then the profile env file the gateway itself reads.
+
+    A gateway process that started before a key was added never sees it (only a
+    fresh out-of-process CLI does), so a board lane or channel name written after
+    startup would refuse to resolve until the gateway is restarted. HERMES_HOME is
+    the same profile root the gateway uses for its own state (see _adapter_state_path),
+    so its .env is a faithful source; the scoped env still wins when present.
+    """
+    value = _get_scoped_secret(name, "")
+    if value:
+        return str(value).strip()
+    root = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    try:
+        for line in (Path(root) / ".env").read_text(encoding="utf-8").splitlines():
+            key, sep, raw = line.partition("=")
+            if sep and key.strip() == name:
+                return raw.strip().strip("'\"")
+    except (OSError, ValueError):
+        return ""
+
+
+def _parse_haven_target_ref(target_ref: str) -> Optional[tuple[str, Optional[str]]]:
+    """Native Haven send targets: an 8-hex channel code, optionally ':<root message id>'
+    to post inside that thread. Core calls this before falling back to the channel
+    directory, so a plugin can declare its own syntax (gateway/outbound/targets.py).
+    The two configured channels also answer to their display names, which is what
+    lets ``haven:#tasks`` work without anyone typing the code; an unrecognised name
+    returns None so the directory still gets its turn.
+    """
+    raw = str(target_ref or "").strip()
+    if not raw:
+        return None
+    match = _HAVEN_TARGET_RE.fullmatch(raw)
+    if match:
+        return match.group(1).lower(), (match.group(2) or None)
+    # A display name may carry the same ':<root message id>' thread suffix.
+    stem, sep, suffix = raw.rpartition(":")
+    wanted = (stem if sep and suffix.isdigit() else raw).lstrip("#").strip().lower()
+    thread = suffix if (sep and suffix.isdigit()) else None
+    if not wanted:
+        return None
+    for code_env, name_env in (("HAVEN_HOME_CHANNEL", "HAVEN_HOME_CHANNEL_NAME"),
+                               ("HAVEN_BOARD_CHANNEL", "HAVEN_BOARD_CHANNEL_NAME")):
+        code = _target_env(code_env)
+        display = _target_env(name_env).lstrip("#").lower()
+        if code and display and wanted == display:
+            return code.lower(), thread
+    return None
 
 
 def check_haven_requirements() -> bool:
@@ -353,6 +410,24 @@ class HavenAdapter(BasePlatformAdapter):
         self._allowed_users: set = {str(u).strip().lower() for u in self.allowed_users if str(u).strip()}
         self.allow_all_users = _truthy_extra(extra, "HAVEN_ALLOW_ALL_USERS", "allow_all_users", False)
         self.require_mention = _truthy_extra(extra, "HAVEN_REQUIRE_MENTION", "require_mention", False)
+        # Task-board lane. A Haven webhook bot is bound to ONE channel per token:
+        # POST /api/webhooks/:token takes no channel override (only username, avatar_url,
+        # reply_to, thread_id, ephemeral+recipient_id), so posting into a second channel
+        # requires a second webhook row and its own token. HAVEN_BOARD_CHANNEL is that
+        # channel's code, HAVEN_BOARD_TOKEN the row's token; where both are set, sends,
+        # reactions and handoff seeds aimed at that channel use the board token, and
+        # every other channel behaves exactly as before.
+        self.board_channel = (_target_env("HAVEN_BOARD_CHANNEL")
+                              or str(extra.get("board_channel") or "")).strip()
+        self.board_token = (_target_env("HAVEN_BOARD_TOKEN")
+                            or str(extra.get("board_token") or "")).strip()
+        # Bot-to-bot chain legs per channel. Haven refuses a webhook POST whose
+        # X-Haven-Chain header exceeds depth 3 (server.js:1728), but nothing on the
+        # server side propagates that depth into the callback it fires, so a client
+        # that never sends the header is always counted as depth 1. The adapter
+        # therefore tracks its own legs: a human-origin turn resets to 1, a webhook
+        # author raises it, and posts echo it so the cap finally bites.
+        self._chain_legs: dict[str, int] = {}
         # P3: shared-channel command guard. Defaults ON — a channel hosting a second
         # webhook must not let either agent answer a slash command aimed at the other.
         self.require_command_mention = _truthy_extra(
@@ -596,8 +671,30 @@ class HavenAdapter(BasePlatformAdapter):
 
     # ── REST ──────────────────────────────────────────────────────────────────
 
+    def _token_for(self, chat_id: str) -> str:
+        """The token that can post into this channel.
+
+        A webhook bot is bound to one channel per token, so a configured board
+        channel uses its own row and token; every other channel uses the normal one.
+        """
+        if self.board_token and self.board_channel and str(chat_id) == self.board_channel:
+            return self.board_token
+        return self.token
+
+    def _chain_header(self, chat_id: str) -> dict[str, str]:
+        """X-Haven-Chain for a post we are about to make in this channel.
+
+        Sent only once a bot is part of the exchange (depth 2+), so a plain human
+        turn stays at the server's default of 1 and no ordinary post is ever
+        refused by the depth guard. Depth 4 would be refused (server.js:1728 allows
+        3), so the adapter stops at 3 and says so instead of eating a 409.
+        """
+        depth = self._chain_legs.get(str(chat_id), 1)
+        return {"X-Haven-Chain": str(depth)} if depth >= 2 else {}
+
     async def _request(self, method: str, path: str, body: Optional[dict] = None, *,
-                       tries: int = 1, multipart: Optional[dict] = None) -> dict:
+                       tries: int = 1, multipart: Optional[dict] = None,
+                       headers: Optional[dict] = None) -> dict:
         if self._client is None:
             raise RuntimeError("Haven HTTP client is not initialised")
         url = f"{self.base_url}{path}"
@@ -611,6 +708,8 @@ class HavenAdapter(BasePlatformAdapter):
                 if _wait_left > 0:
                     await asyncio.sleep(_wait_left)
             kwargs: dict[str, Any] = {}
+            if headers:
+                kwargs["headers"] = headers
             if multipart is not None:
                 kwargs["files"] = multipart
             elif body is not None:
@@ -898,6 +997,13 @@ class HavenAdapter(BasePlatformAdapter):
         thread_val = str(message.get("thread_id") or "") or None
         is_bot_post = bool(message.get("is_webhook"))
         channel_code = channel_id or self.home_channel
+        # Chain legs for this channel, so our own replies can echo X-Haven-Chain:
+        # a human author resets the exchange to depth 1, a webhook author deepens
+        # it, and the counter is capped at 4 rather than growing without bound.
+        if is_bot_post:
+            self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
+        else:
+            self._chain_legs[channel_code] = 1
         if is_bot_post:
             bot_author = str(message.get("webhook_username") or "").strip() or username
             if bot_author.lower() == self.bot_name.lower():
@@ -1316,15 +1422,40 @@ class HavenAdapter(BasePlatformAdapter):
             # non-silent) wake the peer with nothing to act on. Refuse pre-POST.
             return SendResult(success=False, error="degenerate content: empty/whitespace or only tag scaffolding")
         last_id = None
+        token = self._token_for(chat_id)
+        chain = self._chain_header(chat_id)
+        if int(chain.get("X-Haven-Chain") or 1) > 3:
+            # server.js:1728 refuses depth > 3 with retry:false, so asking would
+            # only burn a request and hand the channel a silent failure.
+            return SendResult(success=False, error="chain depth cap: X-Haven-Chain would be "
+                               f"{chain.get('X-Haven-Chain')}; refusing another bot-to-bot leg in {chat_id}")
+        thread_id = str((metadata or {}).get("thread_id") or "") or None
         for index, chunk in enumerate(self._split_message(content, chat_id)):
             body: dict[str, Any] = {"content": chunk}
             if reply_to and self._reply_to_mode != "off" and (
                     self._reply_to_mode == "all" or index == 0):
                 body["reply_to"] = str(reply_to)
+            if thread_id:
+                # A post lands inside a thread only through thread_id (reply_to alone
+                # keeps a main-channel reply); the parent must be top-level in this
+                # bot's channel, which the server enforces with a 400.
+                body["thread_id"] = str(thread_id)
             try:
-                result = await self._request("POST", f"/api/webhooks/{self.token}", body=body, tries=2)
+                result = await self._request("POST", f"/api/webhooks/{token}", body=body,
+                                             tries=2, headers=chain)
             except Exception as e:
-                return SendResult(success=False, error=str(e))
+                why = str(e)
+                if thread_id and "HTTP 400" in why and "thread_id" in why:
+                    body.pop("thread_id", None)
+                    try:
+                        result = await self._request("POST", f"/api/webhooks/{token}", body=body,
+                                                     tries=2, headers=chain)
+                        logger.info("Haven: thread_id %s refused in %s; posted top-level",
+                                    thread_id, chat_id)
+                    except Exception as e2:
+                        return SendResult(success=False, error=str(e2))
+                else:
+                    return SendResult(success=False, error=why)
             last_id = str(result.get("message_id") or last_id or "") or None
             if last_id:
                 self._sent_ids.append(last_id)
@@ -2199,7 +2330,7 @@ class HavenAdapter(BasePlatformAdapter):
         """
         seed = f"Hermes handoff thread: {str(name or 'session')}"[:4000]
         try:
-            result = await self._request("POST", f"/api/webhooks/{self.token}",
+            result = await self._request("POST", f"/api/webhooks/{self._token_for(parent_chat_id)}",
                                          body={"content": seed})
         except Exception as e:
             logger.info("Haven: handoff thread seed refused (%s); core will branch in place",
@@ -2279,6 +2410,14 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
     base = str(_env_or_extra(extra, "HAVEN_BASE_URL", "base_url") or "").rstrip("/")
     if not token or not base:
         return send_error("HAVEN_TOKEN and HAVEN_BASE_URL must be configured")
+    # Same one-channel-per-token rule as the live adapter: a post aimed at the
+    # board channel goes out on the board row's token.
+    _board_channel = (_target_env("HAVEN_BOARD_CHANNEL")
+                      or str(extra.get("board_channel") or "")).strip()
+    _board_token = (_target_env("HAVEN_BOARD_TOKEN")
+                    or str(extra.get("board_token") or "")).strip()
+    if _board_channel and _board_token and str(chat_id) == _board_channel:
+        token = _board_token
     media: list[str] = []
     for entry in media_files or []:
         if isinstance(entry, (tuple, list)):
@@ -2421,6 +2560,9 @@ def register(ctx):
         allow_all_env="HAVEN_ALLOW_ALL_USERS",
         max_message_length=DEFAULT_REPLY_CHUNK,
         emoji="⬡",
+        # 'haven:3fe0474b', 'haven:3fe0474b:603' (post inside that thread) and the two
+        # configured channels by display name are this platform's own target syntax.
+        parse_target_ref_fn=_parse_haven_target_ref,
         pii_safe=False,
         allow_update_command=True,
         platform_hint=(
