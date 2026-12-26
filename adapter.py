@@ -1000,8 +1000,16 @@ class HavenAdapter(BasePlatformAdapter):
         # Chain legs for this channel, so our own replies can echo X-Haven-Chain:
         # a human author resets the exchange to depth 1, a webhook author deepens
         # it, and the counter is capped at 4 rather than growing without bound.
+        # A webhook post that is a ROOT post (no reply_to, no thread_id) starts a
+        # new exchange rather than deepening one: nothing in the channel links it
+        # to our previous reply, so counting it as a further leg produced false
+        # refusals (a legitimate relay lost with no visible trace) after four
+        # consecutive bot posts in a lane. Only threaded/replying bot hops climb.
         if is_bot_post:
-            self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
+            if not reply_to_val and not thread_val:
+                self._chain_legs[channel_code] = 1
+            else:
+                self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
         else:
             self._chain_legs[channel_code] = 1
         if is_bot_post:
