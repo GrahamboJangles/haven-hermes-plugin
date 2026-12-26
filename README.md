@@ -116,6 +116,15 @@ Post on the channel → the listener should log an event → the bot posts a rep
   back through `asyncio.run_coroutine_threadsafe`, and inbound handler errors are logged rather
   than allowed to escape (`_schedule` / `_dispatch`). Keep it that way — a blocking call in an
   adapter coroutine stalls the whole gateway, not just this bot.
+- **Message permalinks are not fetchable by the bot:** Haven renders a message link as
+  `<base>/#<channel code>/<message id>`, which is a client-side hash route, not an API path.
+  The webhook API is write-only (`POST /api/webhooks/<token>`, plus the reaction
+  `PATCH`/`DELETE` variants), so every GET read route 404s — `/api/channels/<ch>/messages/<id>`,
+  `/api/messages/<id>`, `/api/channels/<ch>/messages`, `/api/webhooks`. An agent handed a
+  permalink cannot see the message behind it: it learns of messages only through callbacks
+  that fired (and only ones passing the mention gate). If someone points the bot at a link,
+  ask them to paste the text, or read the message out of the server's own database
+  (`messages` joined to `channels` by `channel_id` → `code`, and to `users` by `user_id`).
 
 ## Testing inbound without a human
 
