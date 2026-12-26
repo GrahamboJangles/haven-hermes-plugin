@@ -1001,7 +1001,13 @@ class HavenAdapter(BasePlatformAdapter):
         # a human author resets the exchange to depth 1, a webhook author deepens
         # it, and the counter is capped at 4 rather than growing without bound.
         if is_bot_post:
-            self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
+            # A webhook-authored ROOT post (no reply_to, no thread_id, and an id we
+            # never sent) starts a fresh exchange: reset depth to 1 instead of
+            # deepening, so cron check-ins and handoffs cannot climb into the cap.
+            if not reply_to_val and not thread_val and message_id not in self._sent_ids:
+                self._chain_legs[channel_code] = 1
+            else:
+                self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
         else:
             self._chain_legs[channel_code] = 1
         if is_bot_post:
@@ -1095,7 +1101,7 @@ class HavenAdapter(BasePlatformAdapter):
             # Queued marker on the message that woke us: when our reply lands,
             # send() swaps it for the done marker; eyes left behind mean the turn
             # died or timed out — the shared "needs a look" signal.
-            if await self._set_reaction(message_id, self.reaction_ack):
+            if await self._set_reaction(message_id, self.reaction_ack, chat_id=channel_code):
                 self._reacted[message_id] = self.reaction_ack
                 while len(self._reacted) > 300:
                     self._reacted.pop(next(iter(self._reacted)))
@@ -1401,14 +1407,18 @@ class HavenAdapter(BasePlatformAdapter):
 
     # ── outbound ──────────────────────────────────────────────────────────────
 
-    async def _set_reaction(self, message_id: str, emoji: str, *, remove: bool = False) -> bool:
+    async def _set_reaction(self, message_id: str, emoji: str, *, chat_id: str = "",
+                            remove: bool = False) -> bool:
         """POST/DELETE a reaction on a message via the p20 webhookEdit route.
-        Never fatal: a failed marker must not eat the turn that woke."""
+        Never fatal: a failed marker must not eat the turn that woke.
+        chat_id selects the webhook token that can see that channel; without it a
+        reaction outside the home channel 404s 'Message not found'."""
         if not self.reactions_on or not message_id or not emoji:
             return False
         method = "DELETE" if remove else "POST"
+        token = self._token_for(chat_id) if chat_id else self.token
         try:
-            await self._request(method, f"/api/webhooks/{self.token}/messages/{message_id}/reactions",
+            await self._request(method, f"/api/webhooks/{token}/messages/{message_id}/reactions",
                                 body={"emoji": emoji}, tries=1)
             return True
         except Exception as e:
@@ -1468,8 +1478,8 @@ class HavenAdapter(BasePlatformAdapter):
             # where the channel scan looks.
             ack = self._reacted.pop(reply_to)
             if ack != self.reaction_done:
-                await self._set_reaction(reply_to, ack, remove=True)
-            await self._set_reaction(reply_to, self.reaction_done)
+                await self._set_reaction(reply_to, ack, chat_id=chat_id, remove=True)
+            await self._set_reaction(reply_to, self.reaction_done, chat_id=chat_id)
         return SendResult(success=True, message_id=last_id)
 
     async def send_typing(self, chat_id: str, metadata: Optional[dict[str, Any]] = None) -> None:
