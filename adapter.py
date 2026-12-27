@@ -1464,6 +1464,7 @@ class HavenAdapter(BasePlatformAdapter):
             # post), so a long status text posts fresh and drops the card pointer.
             self._status_cards.pop(str(chat_id), None)
             self._save_persisted_state()
+            card_id = ""
         for index, chunk in enumerate(chunks):
             body: dict[str, Any] = {"content": chunk}
             if reply_to and self._reply_to_mode != "off" and (
@@ -2235,6 +2236,10 @@ class HavenAdapter(BasePlatformAdapter):
             payload["content"] = caption
         if reply_to:
             payload["reply_to"] = str(reply_to)
+        if str(chat_id) == self.board_channel and self.status_silent:
+            payload["silent"] = True  # server.js:1734 takeSilent
+        if str(chat_id) == self.board_channel and self.status_label:
+            payload["username"] = self.status_label  # server.js:1747 per-message name
         multipart = {
             "payload_json": (None, json.dumps(payload), "application/json"),
             "files[0]": (file_name or file_path.name, file_path.read_bytes(), "application/octet-stream"),

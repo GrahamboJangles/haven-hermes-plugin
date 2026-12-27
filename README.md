@@ -12,7 +12,7 @@ Haven channel ◀──POST /api/webhooks/<token>──────────�
 ```
 
 - **Inbound:** Haven POSTs every message in the webhook's assigned channel to your registered `callback_url`, signed with `X-Haven-Signature: sha256=<HMAC-SHA256(secret, raw body)>`. The adapter serves that URL with a stdlib `ThreadingHTTPServer` listener — no extra deps beyond `httpx` (already in the Hermes venv).
-- **Outbound:** `POST {base}/api/webhooks/<token>` with `{"content": ...}`. Supports `reply_to`, attachments via `multipart/form-data`, edits (`PATCH .../messages/:id`), slash-command registration, and respects Haven's 30 req/min webhook budget (4000-char content cap, replies auto-chunked).
+- **Outbound:** `POST {base}/api/webhooks/<token>` with `{"content": ...}`. Supports `reply_to`, `thread_id`, `silent`, per-message `username`/`avatar_url` overrides, attachments via `multipart/form-data` (`payload_json` + `files[0..9]`), edits (`PATCH .../messages/:id`), deleting our own message (`DELETE .../messages/:id`), slash-command registration (`POST .../commands`) and board sounds (`POST .../sounds`). The webhook API has **no read route**: message GETs 405/404 (see Gotchas). Rate limited to 30 req/min with a 4000-char content cap, replies auto-chunked.
 
 ## Interactive cards (gateway-style, like Hermes's Discord adapter)
 
@@ -96,6 +96,10 @@ Then set the env (Hermes `.env` or your gateway's environment — see `.env.exam
 | `HAVEN_REACTIONS` | no | Acknowledgment reactions: 👀 when a turn is queued, ✅ once our reply posts (default true; needs Haven's p20 bot-reaction route, degrades to none) |
 | `HAVEN_REACTION_ACK` | no | Queued-marker emoji (default 👀) |
 | `HAVEN_REACTION_DONE` | no | Answered-marker emoji (default ✅) |
+| `HAVEN_STATUS_SILENT` | no | Board-lane sends post with `"silent": true` so the lane sees the card and nobody gets notified (default true; `server.js:1734` also honours a bare `@silent` prefix in the text) |
+| `HAVEN_STATUS_LABEL` | no | Per-message display name for board-lane sends, e.g. `Data · board` (default off; `server.js:1747`, clamped to 32 chars) |
+| `HAVEN_STATUS_AVATAR` | no | Per-message avatar for board-lane sends; must be one of this server's uploads or an https image (`server.js:1751`) |
+| `HAVEN_STATUS_SINGLE_CARD` | no | One live status card per lane: later status sends rewrite the stored message through `PATCH …/messages/:id` instead of stacking a new post per phase (default true; `webhookEdit.js:24`) |
 
 `HAVEN_ALLOWED_USERS` is the security gate: with no allowlist and no `HAVEN_ALLOW_ALL_USERS`, strangers in the channel are **not** trusted.
 
