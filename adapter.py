@@ -444,6 +444,17 @@ class HavenAdapter(BasePlatformAdapter):
         self.reactions_on = _truthy_extra(extra, "HAVEN_REACTIONS", "reactions", True)
         self.reaction_ack = str(_env_or_extra(extra, "HAVEN_REACTION_ACK", "reaction_ack", "👀") or "👀")
         self.reaction_done = str(_env_or_extra(extra, "HAVEN_REACTION_DONE", "reaction_done", "✅") or "✅")
+        # Board-lane etiquette, all three supported by the server at 4.31: "silent"
+        # suppresses the notification (server.js:1734 takeSilent, and a bare "@silent"
+        # prefix works there too), "username"/"avatar_url" override the display name
+        # for that one message (server.js:1747/:1751) so a card can say which lane it
+        # belongs to, and PATCH on the edit route rewrites one live card instead of
+        # stacking a new status post per phase (webhookEdit.js:24).
+        self.status_silent = _truthy_extra(extra, "HAVEN_STATUS_SILENT", "status_silent", True)
+        self.status_label = str(_env_or_extra(extra, "HAVEN_STATUS_LABEL", "status_label", "") or "")[:32]
+        self.status_avatar = str(_env_or_extra(extra, "HAVEN_STATUS_AVATAR", "status_avatar", "") or "")[:512]
+        self.status_single_card = _truthy_extra(extra, "HAVEN_STATUS_SINGLE_CARD", "status_single_card", True)
+        self._status_cards: dict[str, str] = {}  # channel_code -> message_id of its live status card
         self._reacted: dict[str, str] = {}  # message_id -> ack emoji stamped (bounded)
         self.max_message_length = int(extra.get("max_message_length") or DEFAULT_REPLY_CHUNK)
         self._client: Optional[Any] = None
@@ -914,6 +925,12 @@ class HavenAdapter(BasePlatformAdapter):
                 key, value = str(key or ""), str(value or "")
                 if key and value:
                     self._user_id_map.setdefault(key, value)
+        cards = data.get("status_cards") or {}
+        if isinstance(cards, dict):
+            for key, value in cards.items():
+                key, value = str(key or ""), str(value or "")
+                if key and value:
+                    self._status_cards.setdefault(key, value)
 
     def _save_persisted_state(self) -> None:
         """P11-port: atomic write (tmp + os.replace) so a crash never leaves half a
@@ -926,6 +943,7 @@ class HavenAdapter(BasePlatformAdapter):
                     for k, v in self._foreign_webhooks.items()
                 },
                 "user_id_map": {str(k): str(v) for k, v in self._user_id_map.items()},
+                "status_cards": {str(k): str(v) for k, v in self._status_cards.items()},
             }
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".json.tmp")
@@ -1000,12 +1018,24 @@ class HavenAdapter(BasePlatformAdapter):
         # Chain legs for this channel, so our own replies can echo X-Haven-Chain:
         # a human author resets the exchange to depth 1, a webhook author deepens
         # it, and the counter is capped at 4 rather than growing without bound.
+        # A webhook post that is a ROOT post (no reply_to, no thread_id) starts a
+        # new exchange rather than deepening one: nothing in the channel links it
+        # to our previous reply, so counting it as a further leg produced false
+        # refusals (a legitimate relay lost with no visible trace) after four
+        # consecutive bot posts in a lane. Only threaded/replying bot hops climb.
         if is_bot_post:
-            # A webhook-authored ROOT post (no reply_to, no thread_id, and an id we
-            # never sent) starts a fresh exchange: reset depth to 1 instead of
-            # deepening, so cron check-ins and handoffs cannot climb into the cap.
-            if not reply_to_val and not thread_val and message_id not in self._sent_ids:
+            if not reply_to_val and not thread_val:
                 self._chain_legs[channel_code] = 1
+            elif not ({str(i) for i in self._sent_ids} & {str(reply_to_val or ""), str(thread_val or "")}):
+                # A bot-to-bot loop can only close through messages this adapter
+                # posted, so climbing is warranted only when this hop replies into
+                # one of them. Replying into a thread anchored on a human (or on
+                # another bot's own card) is a new exchange: climbing it reached the
+                # cap of 4 regardless of the root-post reset and silently dropped
+                # two replies in one lane at 18:55:43 (497 chars) and 19:02:28 (242
+                # chars), and a third at 19:47:53 (303 chars). Restart at 2 - a bot
+                # is still in the exchange - rather than at 1.
+                self._chain_legs[channel_code] = 2
             else:
                 self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
         else:
@@ -1440,7 +1470,16 @@ class HavenAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="chain depth cap: X-Haven-Chain would be "
                                f"{chain.get('X-Haven-Chain')}; refusing another bot-to-bot leg in {chat_id}")
         thread_id = str((metadata or {}).get("thread_id") or "") or None
-        for index, chunk in enumerate(self._split_message(content, chat_id)):
+        chunks = self._split_message(content, chat_id)
+        is_board = str(chat_id) == self.board_channel
+        card_id = str(self._status_cards.get(str(chat_id)) or "") if is_board else ""
+        if card_id and len(chunks) > 1:
+            # A status card holds one message (PATCH has the same 4000-char cap as a
+            # post), so a long status text posts fresh and drops the card pointer.
+            self._status_cards.pop(str(chat_id), None)
+            self._save_persisted_state()
+            card_id = ""
+        for index, chunk in enumerate(chunks):
             body: dict[str, Any] = {"content": chunk}
             if reply_to and self._reply_to_mode != "off" and (
                     self._reply_to_mode == "all" or index == 0):
@@ -1450,12 +1489,40 @@ class HavenAdapter(BasePlatformAdapter):
                 # keeps a main-channel reply); the parent must be top-level in this
                 # bot's channel, which the server enforces with a 400.
                 body["thread_id"] = str(thread_id)
+            if is_board and self.status_silent:
+                # server.js:1734 takeSilent: the lane still sees the card, nobody gets
+                # notified. A bare "@silent" prefix on the content does the same server
+                # side, so the agent can opt in per message without this knob.
+                body["silent"] = True
+            if is_board and index == 0 and self.status_label:
+                body["username"] = self.status_label  # server.js:1747 per-message name
+            if is_board and index == 0 and self.status_avatar:
+                body["avatar_url"] = self.status_avatar  # server.js:1751 per-message avatar
             try:
-                result = await self._request("POST", f"/api/webhooks/{token}", body=body,
-                                             tries=2, headers=chain)
+                if card_id and index == 0:
+                    # One live card per lane: rewrite it through the edit route
+                    # (webhookEdit.js:24) instead of stacking a post per phase.
+                    result = await self._request("PATCH", f"/api/webhooks/{token}/messages/{card_id}",
+                                                 body=body, tries=2)
+                else:
+                    result = await self._request("POST", f"/api/webhooks/{token}", body=body,
+                                                 tries=2, headers=chain)
             except Exception as e:
                 why = str(e)
-                if thread_id and "HTTP 400" in why and "thread_id" in why:
+                if card_id and index == 0:
+                    # Card gone, protected, or the fork has no edit route: post fresh
+                    # rather than lose the status line entirely.
+                    logger.info("Haven: status card PATCH in %s refused (%s); posting fresh",
+                                chat_id, why[:120])
+                    self._status_cards.pop(str(chat_id), None)
+                    self._save_persisted_state()
+                    card_id = ""
+                    try:
+                        result = await self._request("POST", f"/api/webhooks/{token}", body=body,
+                                                     tries=2, headers=chain)
+                    except Exception as e2:
+                        return SendResult(success=False, error=str(e2))
+                elif thread_id and "HTTP 400" in why and "thread_id" in why:
                     body.pop("thread_id", None)
                     try:
                         result = await self._request("POST", f"/api/webhooks/{token}", body=body,
@@ -1466,9 +1533,12 @@ class HavenAdapter(BasePlatformAdapter):
                         return SendResult(success=False, error=str(e2))
                 else:
                     return SendResult(success=False, error=why)
-            last_id = str(result.get("message_id") or last_id or "") or None
+            last_id = str(result.get("message_id") or (card_id if index == 0 else "")
+                          or last_id or "") or None
             if last_id:
                 self._sent_ids.append(last_id)
+                if is_board and self.status_single_card and len(chunks) == 1:
+                    self._status_cards[str(chat_id)] = str(last_id)
                 self._save_persisted_state()
             # 2026-12-19 fix #5: fixed gap removed — _request paces every
             # webhook-lane request through the shared _next_webhook_at deadline.
@@ -2180,6 +2250,10 @@ class HavenAdapter(BasePlatformAdapter):
             payload["content"] = caption
         if reply_to:
             payload["reply_to"] = str(reply_to)
+        if str(chat_id) == self.board_channel and self.status_silent:
+            payload["silent"] = True  # server.js:1734 takeSilent
+        if str(chat_id) == self.board_channel and self.status_label:
+            payload["username"] = self.status_label  # server.js:1747 per-message name
         multipart = {
             "payload_json": (None, json.dumps(payload), "application/json"),
             "files[0]": (file_name or file_path.name, file_path.read_bytes(), "application/octet-stream"),
