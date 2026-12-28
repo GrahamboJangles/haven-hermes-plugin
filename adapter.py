@@ -973,47 +973,32 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
             return SendResult(success=False, error=f"Haven attachment send failed: {e}")
         return SendResult(success=True, message_id=str(result.get("message_id") or "") or None)
 
-    async def send_image_file(self, chat_id: str, image_path: str, caption: str = "", *,
-                              file_name: Optional[str] = None,
-                              reply_to: Optional[str] = None,
-                              metadata: Optional[dict[str, Any]] = None,
-                              **kwargs) -> SendResult:
-        # Param name follows BasePlatformAdapter.send_image_file(image_path=...): cron
-        # (scheduler_delivery_media) and gateway routes call with the base kw grammar, so
-        # a 'path' name TypeErrors on every cron image send; **kwargs swallows extras.
-        return await self._send_attachment(chat_id, image_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+    async def _send_media(self, chat_id: str, path: str, caption: str = "", /, **opts) -> SendResult:
+        """One funnel under the four base media verbs: Haven's webhook file route serves
+        any file type, so image/document/video/voice all ride _send_attachment (overriding
+        the base fallback-notice stubs for native video/voice delivery). The per-verb path
+        kw names the core calls with (image_path/file_path/video_path/audio_path) stay on
+        the wrappers below — a generic 'path' name TypeErrors on every cron image send —
+        and unknown extras (run_notifications sends is_voice= to send_voice) ride opts and
+        are picked by name with .get; splatting them into _send_attachment's fixed
+        signature would TypeError, so the funnel swallows them. The leading / keeps a
+        stray path=/caption= keyword in opts from colliding with the funnel's own params."""
+        return await self._send_attachment(chat_id, path, caption,
+                                           file_name=opts.get("file_name"),
+                                           reply_to=opts.get("reply_to"),
+                                           metadata=opts.get("metadata"))
 
-    async def send_document(self, chat_id: str, file_path: str, caption: str = "", *,
-                            file_name: Optional[str] = None,
-                            reply_to: Optional[str] = None,
-                            metadata: Optional[dict[str, Any]] = None,
-                            **kwargs) -> SendResult:
-        return await self._send_attachment(chat_id, file_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+    async def send_image_file(self, chat_id: str, image_path: str, caption: str = "", **opts) -> SendResult:
+        return await self._send_media(chat_id, image_path, caption, **opts)
 
-    async def send_video(self, chat_id: str, video_path: str, caption: str = "", *,
-                         file_name: Optional[str] = None,
-                         reply_to: Optional[str] = None,
-                         metadata: Optional[dict[str, Any]] = None,
-                         **kwargs) -> SendResult:
-        # Haven's webhook file route serves any file type, so override the base
-        # fallback-notice stubs for native video/voice delivery (parity with
-        # platforms that implement send_video/send_voice).
-        return await self._send_attachment(chat_id, video_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+    async def send_document(self, chat_id: str, file_path: str, caption: str = "", **opts) -> SendResult:
+        return await self._send_media(chat_id, file_path, caption, **opts)
 
-    async def send_voice(self, chat_id: str, audio_path: str, caption: str = "", *,
-                         file_name: Optional[str] = None,
-                         reply_to: Optional[str] = None,
-                         metadata: Optional[dict[str, Any]] = None,
-                         **kwargs) -> SendResult:
-        return await self._send_attachment(chat_id, audio_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+    async def send_video(self, chat_id: str, video_path: str, caption: str = "", **opts) -> SendResult:
+        return await self._send_media(chat_id, video_path, caption, **opts)
+
+    async def send_voice(self, chat_id: str, audio_path: str, caption: str = "", **opts) -> SendResult:
+        return await self._send_media(chat_id, audio_path, caption, **opts)
 
     def reply_message_count(self, content: str, metadata: Optional[dict[str, Any]] = None) -> int:
         """Messages send() would post for content — the stream ceiling's gate
