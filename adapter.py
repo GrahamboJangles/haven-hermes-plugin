@@ -973,47 +973,37 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
             return SendResult(success=False, error=f"Haven attachment send failed: {e}")
         return SendResult(success=True, message_id=str(result.get("message_id") or "") or None)
 
-    async def send_image_file(self, chat_id: str, image_path: str, caption: str = "", *,
-                              file_name: Optional[str] = None,
-                              reply_to: Optional[str] = None,
-                              metadata: Optional[dict[str, Any]] = None,
-                              **kwargs) -> SendResult:
-        # Param name follows BasePlatformAdapter.send_image_file(image_path=...): cron
-        # (scheduler_delivery_media) and gateway routes call with the base kw grammar, so
-        # a 'path' name TypeErrors on every cron image send; **kwargs swallows extras.
-        return await self._send_attachment(chat_id, image_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+    async def _attachment_body(self, chat_id: str, path: str, caption: str,
+                               **kwargs) -> SendResult:
+        """Shared body for the four attachment senders below.
 
-    async def send_document(self, chat_id: str, file_path: str, caption: str = "", *,
-                            file_name: Optional[str] = None,
-                            reply_to: Optional[str] = None,
-                            metadata: Optional[dict[str, Any]] = None,
-                            **kwargs) -> SendResult:
-        return await self._send_attachment(chat_id, file_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+        Each sender keeps the base-class keyword its callers use (image_path /
+        file_path / video_path / audio_path: cron's scheduler_delivery_media and
+        the gateway routes pass it by name - kanban_watchers.py:207-209,
+        slash_commands_session.py:1181, run_notifications.py:308 - so renaming it
+        TypeErrors on every one of those sends). Unknown extras stay swallowed
+        here instead of reaching _send_attachment, matching **kwargs there.
+        """
+        return await self._send_attachment(
+            chat_id, path, caption,
+            file_name=kwargs.get("file_name"),
+            reply_to=kwargs.get("reply_to"),
+            metadata=kwargs.get("metadata"),
+        )
 
-    async def send_video(self, chat_id: str, video_path: str, caption: str = "", *,
-                         file_name: Optional[str] = None,
-                         reply_to: Optional[str] = None,
-                         metadata: Optional[dict[str, Any]] = None,
-                         **kwargs) -> SendResult:
-        # Haven's webhook file route serves any file type, so override the base
-        # fallback-notice stubs for native video/voice delivery (parity with
-        # platforms that implement send_video/send_voice).
-        return await self._send_attachment(chat_id, video_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+    # Haven's webhook file route serves any file type, so all four override the
+    # base fallback-notice stubs and give native video/voice delivery parity.
+    async def send_image_file(self, chat_id: str, image_path: str, caption: str = "", **kwargs) -> SendResult:
+        return await self._attachment_body(chat_id, image_path, caption, **kwargs)
 
-    async def send_voice(self, chat_id: str, audio_path: str, caption: str = "", *,
-                         file_name: Optional[str] = None,
-                         reply_to: Optional[str] = None,
-                         metadata: Optional[dict[str, Any]] = None,
-                         **kwargs) -> SendResult:
-        return await self._send_attachment(chat_id, audio_path, caption,
-                                           file_name=file_name, reply_to=reply_to,
-                                           metadata=metadata)
+    async def send_document(self, chat_id: str, file_path: str, caption: str = "", **kwargs) -> SendResult:
+        return await self._attachment_body(chat_id, file_path, caption, **kwargs)
+
+    async def send_video(self, chat_id: str, video_path: str, caption: str = "", **kwargs) -> SendResult:
+        return await self._attachment_body(chat_id, video_path, caption, **kwargs)
+
+    async def send_voice(self, chat_id: str, audio_path: str, caption: str = "", **kwargs) -> SendResult:
+        return await self._attachment_body(chat_id, audio_path, caption, **kwargs)
 
     def reply_message_count(self, content: str, metadata: Optional[dict[str, Any]] = None) -> int:
         """Messages send() would post for content — the stream ceiling's gate
