@@ -1026,6 +1026,16 @@ class HavenAdapter(BasePlatformAdapter):
         if is_bot_post:
             if not reply_to_val and not thread_val:
                 self._chain_legs[channel_code] = 1
+            elif not ({str(i) for i in self._sent_ids} & {str(reply_to_val or ""), str(thread_val or "")}):
+                # A bot-to-bot loop can only close through messages this adapter
+                # posted, so climbing is warranted only when this hop replies into
+                # one of them. Replying into a thread anchored on a human (or on
+                # another bot's own card) is a new exchange: climbing it reached the
+                # cap of 4 regardless of the root-post reset and silently dropped
+                # two replies in one lane at 18:55:43 (497 chars) and 19:02:28 (242
+                # chars), and a third at 19:47:53 (303 chars). Restart at 2 - a bot
+                # is still in the exchange - rather than at 1.
+                self._chain_legs[channel_code] = 2
             else:
                 self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
         else:
