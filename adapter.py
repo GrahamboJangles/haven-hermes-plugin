@@ -410,6 +410,12 @@ class HavenAdapter(BasePlatformAdapter):
         self._allowed_users: set = {str(u).strip().lower() for u in self.allowed_users if str(u).strip()}
         self.allow_all_users = _truthy_extra(extra, "HAVEN_ALLOW_ALL_USERS", "allow_all_users", False)
         self.require_mention = _truthy_extra(extra, "HAVEN_REQUIRE_MENTION", "require_mention", False)
+        # P18: a webhook-authored post threaded under one of my own ids opened the
+        # mention gate on lineage alone, and answering it is exactly what wakes the
+        # peer (measured at 21:51:01 -> 21:52:02 EST: two replies posted, the third
+        # stopped by the chain cap). Bots must name me; humans may keep relying on
+        # thread/reply lineage. HAVEN_BOT_NAMED_MENTION=false restores the old rule.
+        self.bot_named_mention = _truthy_extra(extra, "HAVEN_BOT_NAMED_MENTION", "bot_named_mention", True)
         # Task-board lane. A Haven webhook bot is bound to ONE channel per token:
         # POST /api/webhooks/:token takes no channel override (only username, avatar_url,
         # reply_to, thread_id, ephemeral+recipient_id), so posting into a second channel
@@ -859,6 +865,13 @@ class HavenAdapter(BasePlatformAdapter):
                 return True
         return False
 
+    def _names_bot(self, content: str) -> bool:
+        """Literal @<bot_name> in the body. Deliberately stricter than
+        _mentions_or_replies_to_bot: it ignores thread lineage, which for a bot
+        author means a relay aimed at me rather than a request to me.
+        """
+        return bool(self.bot_name and f"@{self.bot_name.lower()}" in (content or "").lower())
+
     def _note_foreign_webhook(self, channel_code: str, author: str) -> None:
         """Learn that a channel is shared by recording the other webhooks we hear.
 
@@ -1105,6 +1118,9 @@ class HavenAdapter(BasePlatformAdapter):
                             len(content), hash_for_log(bot_author), hash_for_log(channel_code))
                 self._annotate_received(message_id, "dropped: degenerate turn")
                 return
+            if self.bot_named_mention and not self._names_bot(content):
+                self._annotate_received(message_id, "dropped: bot post without a named @mention")
+                return  # a relay inside my thread is not a request to me
             if not self._mentions_or_replies_to_bot(content, reply_to_val, thread_val):
                 # Silent by design (no log line): the only trace that a bot post was
                 # seen and declined is this annotation in the received buffer.
