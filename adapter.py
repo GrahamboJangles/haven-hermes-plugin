@@ -33,8 +33,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
-import hmac
 import json
 import os
 import re
@@ -42,11 +40,8 @@ from pathlib import Path
 import logging
 import threading
 import time
-import uuid
 from collections import deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
-from urllib.parse import urlsplit, quote as _quote_url
 
 from gateway.config import Platform
 
@@ -57,13 +52,11 @@ from gateway.platforms._shared import (
 )
 from gateway.platforms.base import (
     BasePlatformAdapter,
-    ExecApprovalPrompt,
     SendResult,
     cache_document_from_bytes,
-    cache_image_from_bytes_async,
 )
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.platforms.helpers import MessageDeduplicator, cancel_task, hash_for_log
+from gateway.platforms.helpers import MessageDeduplicator, hash_for_log
 from .split import split_message, utf16_len as _utf16_len, utf16_take as _utf16_take
 from .state import StateMixin, _adapter_state_path
 from .webhook_http import WebhookHttpMixin
@@ -79,21 +72,13 @@ logger = logging.getLogger(__name__)
 # Data's half of the module split. Relative imports: the plugin loads as a package
 # (__init__.py -> from .adapter import register), so siblings must be imported that way.
 from .callback_server import DEFAULT_BIND, DEFAULT_PATH, _TRUTHY, HavenCallbackServer
-from .cards import MAX_MESSAGE_LENGTH, _MARKDOWN_LINK_SAFE_URL_CHARS, CardsMixin
+from .cards import MAX_MESSAGE_LENGTH, CardsMixin
 from .gates import GatesMixin, _degenerate_content
 
 
 _HAVEN_WIRE_CAP = MAX_MESSAGE_LENGTH  # alias mirrored onto the adapter class (core reads the CLASS attr)
 DEFAULT_REPLY_CHUNK = 2400  # our chunk size: comfortably under the server cap
 
-
-# Markdown-link URL passthrough (Discord _format_discord_markdown_link parity): chars quote()
-# must NOT escape inside the <...> target of a [label](<url>) link.
-
-
-# Command-shaped text: Hermes' own control plane (/approve, /deny, /new, /skill ...)
-# arrives as ordinary message text, because Haven only fires ``event: command``
-# callbacks for commands *it* registered. A bare approval verb is the same hazard.
 
 # Turn-sanity predicate (P15 port): a message can be well-formed and still carry
 # NO actionable text. Measured live on the shared channel: msg 259 (reply->254)
@@ -925,8 +910,6 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
                 if is_board and self.status_single_card and len(chunks) == 1:
                     self._status_cards[str(chat_id)] = str(last_id)
                 self._save_persisted_state()
-            # 2026-12-19 fix #5: fixed gap removed — _request paces every
-            # webhook-lane request through the shared _next_webhook_at deadline.
         if reply_to and reply_to in self._reacted:
             # A reply landed for a message we had marked: swap eyes for the
             # done marker on the SOURCE message, not the reply — the source is
@@ -941,7 +924,7 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
         return None  # Haven's webhook API has no typing indicator
 
 
-    # ── exec-approval + slash-confirm cards (Discord-gateway style) ──────
+    # ── attachments: image, document, video and voice all ride Haven's one file route ──
 
 
     async def _send_attachment(self, chat_id: str, path: str, caption: str = "", *,
@@ -1101,8 +1084,6 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
                 self._save_persisted_state()
                 prev_id = new_id
             delivered += 1
-            # 2026-12-19 fix #5: fixed gap removed — _request paces every
-            # webhook-lane request through the shared _next_webhook_at deadline.
         last_id = continuation_ids[-1] if continuation_ids else str(message_id)
         return SendResult(success=True, message_id=last_id,
                           continuation_message_ids=tuple(continuation_ids),

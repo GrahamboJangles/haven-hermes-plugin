@@ -21,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_LENGTH = 4000  # Haven webhook content cap
 
+# Markdown-link URL passthrough (Discord _format_discord_markdown_link parity): chars quote()
+# must NOT escape inside the <...> target of a [label](<url>) link.
+
 _MARKDOWN_LINK_SAFE_URL_CHARS = ":/?#[]@!$&'*+,;=%"
 
 def _flatten_clarify_choices(choices: Optional[list]) -> list[str]:
@@ -44,6 +47,9 @@ def _flatten_clarify_choices(choices: Optional[list]) -> list[str]:
             return " ".join(_one(x) for x in c).strip()
         return str(c).strip()
     return [s for s in (_one(c) for c in (choices or [])) if s][:24]
+
+# ── exec-approval + slash-confirm cards (Discord-gateway style) ─────────
+
 
 class CardsMixin:
     """Card, prompt and picker half of HavenAdapter: interaction resolution, expiry, greyout."""

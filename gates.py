@@ -20,6 +20,10 @@ def _degenerate_content(content: Any) -> bool:
         return True
     return not _TAG_SCAFFOLD_RE.sub("", text).strip()
 
+# Command-shaped text: Hermes' own control plane (/approve, /deny, /new, /skill ...)
+# arrives as ordinary message text, because Haven only fires ``event: command``
+# callbacks for commands *it* registered. A bare approval verb is the same hazard.
+
 _APPROVAL_HEADS = {"approve", "deny", "allow", "reject", "cancel"}
 
 _SLASH_HEAD_RE = re.compile(r"^/([A-Za-z][\w-]*)(?:\s|$)")
