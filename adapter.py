@@ -91,24 +91,6 @@ DEFAULT_REPLY_CHUNK = 2400  # our chunk size: comfortably under the server cap
 # must NOT escape inside the <...> target of a [label](<url>) link.
 
 
-def _utf16_len(text: str) -> int:
-    """UTF-16 code units of ``text``: Haven's webhook route measures the 4000-char content cap
-    with JS ``string.length`` (server.js:1754), which counts each astral character (emoji,
-    many CJK-extension glyphs) as 2. Python ``len`` counts codepoints, so astral-heavy replies
-    measured in codepoints can exceed the wire cap; every split here measures in these units."""
-    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in text or "")
-
-
-def _utf16_take(text: str, budget: int) -> tuple[str, str]:
-    """Split ``text`` at the largest prefix fitting ``budget`` UTF-16 units -> (taken, rest)."""
-    units = 0
-    for i, ch in enumerate(text):
-        u = 2 if ord(ch) > 0xFFFF else 1
-        if units + u > budget:
-            return text[:i], text[i:]
-        units += u
-    return text, ""
-
 # Command-shaped text: Hermes' own control plane (/approve, /deny, /new, /skill ...)
 # arrives as ordinary message text, because Haven only fires ``event: command``
 # callbacks for commands *it* registered. A bare approval verb is the same hazard.
