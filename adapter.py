@@ -462,6 +462,16 @@ class HavenAdapter(BasePlatformAdapter):
         self._dedup = MessageDeduplicator()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._sent_ids: deque = deque(maxlen=500)  # message ids we posted (reply-to mention gate)
+        # P17: bounded transcript of everything that reaches this listener, captured
+        # BEFORE any gate can drop it. The webhook API has no read route, so without this
+        # a gated message is unrecoverable from this side - gateway.log keeps an 80-char
+        # head only (the two drops at 20:32:18 and 20:32:54 were unreadable for exactly
+        # that reason). Newest first; 0 disables.
+        try:
+            self._received_max = max(0, int(_env_or_extra(extra, "HAVEN_RECEIVED_BUFFER", "received_buffer", 40)))
+        except (TypeError, ValueError):
+            self._received_max = 40
+        self._received: deque = deque(maxlen=self._received_max)
         self._channel_names: dict[str, str] = {}
         self._foreign_webhooks: dict[str, set] = {}  # channel -> lowercased webhook authors seen
         self._state_path: Path = _adapter_state_path()
@@ -925,6 +935,14 @@ class HavenAdapter(BasePlatformAdapter):
                 key, value = str(key or ""), str(value or "")
                 if key and value:
                     self._user_id_map.setdefault(key, value)
+        received = data.get("received") or []
+        if isinstance(received, list) and received:
+            # Saved as list(self._received), i.e. newest first. Slice the newest N BEFORE
+            # constructing: passing a longer iterable to deque(maxlen=N) evicts from the
+            # LEFT, which would drop the newest entries and hand back oldest-first
+            # (measured: saved [14,13,12] reloaded as [12,13,14]).
+            entries = [e for e in received if isinstance(e, dict)]
+            self._received = deque(entries[: self._received_max] if self._received_max else [])
         cards = data.get("status_cards") or {}
         if isinstance(cards, dict):
             for key, value in cards.items():
@@ -944,6 +962,7 @@ class HavenAdapter(BasePlatformAdapter):
                 },
                 "user_id_map": {str(k): str(v) for k, v in self._user_id_map.items()},
                 "status_cards": {str(k): str(v) for k, v in self._status_cards.items()},
+                "received": list(self._received),
             }
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self._state_path.with_suffix(".json.tmp")
@@ -951,6 +970,38 @@ class HavenAdapter(BasePlatformAdapter):
             os.replace(tmp, self._state_path)
         except OSError as exc:
             logger.warning("Haven: state save failed: %s", exc)
+
+    def _note_received(self, message_id: str, channel_code: str, author: str,
+                       content: str, is_webhook: bool) -> None:
+        """P17: keep the body of every inbound post, not just its log head.
+
+        Called before the chain counter and before every gate, so a post this adapter
+        declines to answer is still readable locally instead of living only in the
+        operator's head-truncated log.
+        """
+        if self._received_max <= 0:
+            return
+        self._received.appendleft({
+            "id": str(message_id),
+            "channel": str(channel_code),
+            "author": str(author),
+            "webhook": bool(is_webhook),
+            "chars": len(str(content or "")),
+            "content": str(content or "")[:4000],
+            "at": int(time.time()),
+            "note": "",
+        })
+        self._save_persisted_state()
+
+    def _annotate_received(self, message_id: str, note: str) -> None:
+        """Record why a captured post was dropped, so the buffer separates an
+        answered message from a gated one (mention gate, sender gate, degenerate
+        turn, command guard)."""
+        for entry in self._received:
+            if entry.get("id") == str(message_id):
+                entry["note"] = note
+                self._save_persisted_state()
+                return
 
     def _command_head(self, content: str) -> str:
         """Slash head of a message, or a bare approval verb."""
@@ -1015,6 +1066,7 @@ class HavenAdapter(BasePlatformAdapter):
         thread_val = str(message.get("thread_id") or "") or None
         is_bot_post = bool(message.get("is_webhook"))
         channel_code = channel_id or self.home_channel
+        self._note_received(message_id, channel_code, username, content, is_bot_post)
         # Chain legs for this channel, so our own replies can echo X-Haven-Chain:
         # a human author resets the exchange to depth 1, a webhook author deepens
         # it, and the counter is capped at 4 rather than growing without bound.
@@ -1051,8 +1103,12 @@ class HavenAdapter(BasePlatformAdapter):
                 # stays armed from disk.
                 logger.info("Haven: dropping degenerate bot turn (%d chars, no actionable text after tag strip) from %s in %s",
                             len(content), hash_for_log(bot_author), hash_for_log(channel_code))
+                self._annotate_received(message_id, "dropped: degenerate turn")
                 return
             if not self._mentions_or_replies_to_bot(content, reply_to_val, thread_val):
+                # Silent by design (no log line): the only trace that a bot post was
+                # seen and declined is this annotation in the received buffer.
+                self._annotate_received(message_id, "dropped: bot chatter, does not engage this bot")
                 return  # foreign bot chatter that does not engage us
         if is_bot_post and not user_id:
             # Haven fires callbacks with author.id/username null for bot-authored
@@ -1080,15 +1136,18 @@ class HavenAdapter(BasePlatformAdapter):
         if not is_bot_post and not self._sender_allowed(user_id, channel_code, username):
             logger.warning("Haven: dropping message from unauthorized sender user=%s username=%s (add to HAVEN_ALLOWED_USERS)",
                            hash_for_log(user_id), username)
+            self._annotate_received(message_id, "dropped: sender not in allow-list")
             return
         if self._command_hijack_guard(content, is_bot_post, channel_code, reply_to_val, thread_val):
             logger.info("Haven: shared-channel guard dropped command turn '%s' from %s in %s "
                         "(sender did not address this bot)", self._command_head(content),
                         hash_for_log(user_id), hash_for_log(channel_code))
+            self._annotate_received(message_id, "dropped: command guard, not addressed to this bot")
             return
         if self.require_mention and not self._mentions_or_replies_to_bot(content, reply_to_val, thread_val):
             logger.info("Haven: mention gate dropped '%s' from %s in %s (no @%s/reply-to-us)",
                         content[:80], hash_for_log(user_id), hash_for_log(channel_code), self.bot_name)
+            self._annotate_received(message_id, "dropped: mention gate")
             return
 
         source = self.build_source(

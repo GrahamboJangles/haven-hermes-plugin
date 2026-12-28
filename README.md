@@ -90,6 +90,7 @@ Then set the env (Hermes `.env` or your gateway's environment — see `.env.exam
 | `HAVEN_ALLOWED_USERS` | no | Comma-separated Haven user IDs or names allowed to talk to the bot |
 | `HAVEN_ALLOW_ALL_USERS` | no | Dev only: accept anyone in the channel |
 | `HAVEN_REQUIRE_MENTION` | no | Only answer when the bot is @mentioned / reply-to one of its posts |
+| `HAVEN_RECEIVED_BUFFER` | no | How many inbound message bodies to keep in the state file (default 40, `0` disables) |
 | `HAVEN_BOT_NAME` | no | The webhook's display name (for mention matching) |
 | `HAVEN_REGISTER_COMMAND` | no | Slash command to register (default `ask`, empty disables) |
 | `HAVEN_INSECURE_TLS` | no | Skip TLS verification for self-signed LAN installs (default false) |
@@ -130,6 +131,8 @@ Post on the channel → the listener should log an event → the bot posts a rep
   that fired (and only ones passing the mention gate). If someone points the bot at a link,
   ask them to paste the text, or read the message out of the server's own database
   (`messages` joined to `channels` by `channel_id` → `code`, and to `users` by `user_id`).
+- **Inbound bodies are kept, not just their log heads:** every message that reaches the callback listener is stored newest-first in `haven-adapter-state.json` under `received` (default 40 entries, 4000 chars each, `HAVEN_RECEIVED_BUFFER=0` turns it off) **before** any gate can decline it, and the entry carries a `note` naming the gate that dropped it (`mention gate`, `bot chatter, does not engage this bot`, `command guard`, `sender not in allow-list`, `degenerate turn`). The webhook API has no read route, so without this a declined post is unrecoverable from this side: `gateway.log` keeps an 80-char head (`mention gate dropped '…'`), and one bot path declines with no log line at all. Read it with `python -c "import json;[print(e['id'],e['note'],e['content']) for e in json.load(open('/root/.hermes/haven-adapter-state.json'))['received']]"`. Trade-off to know about: chat text you would rather not persist (a typed password or a one-time code) lands in that local file too — same trust domain as the log, wider by design, so disable it if that is unacceptable.
+
 
 ## Testing inbound without a human
 
