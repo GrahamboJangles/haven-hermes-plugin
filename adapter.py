@@ -64,18 +64,10 @@ from gateway.platforms.base import (
 )
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.platforms.helpers import MessageDeduplicator, cancel_task, hash_for_log
+from .split import split_message, utf16_len as _utf16_len, utf16_take as _utf16_take
+from .state import StateMixin, _adapter_state_path
+from .webhook_http import WebhookHttpMixin
 
-
-def _adapter_state_path() -> Path:
-    """P11-port: persistent peer-channel map + sent-id ledger across cold reloads.
-
-    The P3 command guard is only as good as its memory: a fresh gateway process
-    starts with an empty _foreign_webhooks map and an empty sent-id deque, so the
-    first shared-channel slash command after a bounce is answered by the wrong
-    agent. Persist both on the Hermes home dir, same shape the peer bot keeps.
-    """
-    root = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
-    return Path(root) / "haven-adapter-state.json"
 
 try:
     import httpx
@@ -93,7 +85,6 @@ from .gates import GatesMixin, _degenerate_content
 
 _HAVEN_WIRE_CAP = MAX_MESSAGE_LENGTH  # alias mirrored onto the adapter class (core reads the CLASS attr)
 DEFAULT_REPLY_CHUNK = 2400  # our chunk size: comfortably under the server cap
-_WEBHOOK_MIN_GAP = 2.1  # 30 req/min webhook lane -> shared pacing floor
 
 
 # Markdown-link URL passthrough (Discord _format_discord_markdown_link parity): chars quote()
@@ -230,7 +221,7 @@ def _is_connected(config: Any) -> bool:
     return bool(extra.get("token") and extra.get("base_url") and extra.get("callback_secret"))
 
 
-class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter):
+class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, WebhookHttpMixin):
     """Async Haven adapter: local callback listener for inbound, webhook REST for outbound."""
 
     # Platforms with a hard message cap set _EA_CARD_CAP so the exec-approval card
@@ -590,126 +581,7 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter):
                     visible, hidden)
         return (visible, hidden)
 
-    # ── REST ──────────────────────────────────────────────────────────────────
-
-    def _token_for(self, chat_id: str) -> str:
-        """The token that can post into this channel.
-
-        A webhook bot is bound to one channel per token, so a configured board
-        channel uses its own row and token; every other channel uses the normal one.
-        """
-        if self.board_token and self.board_channel and str(chat_id) == self.board_channel:
-            return self.board_token
-        return self.token
-
-    def _chain_header(self, chat_id: str) -> dict[str, str]:
-        """X-Haven-Chain for a post we are about to make in this channel.
-
-        Sent only once a bot is part of the exchange (depth 2+), so a plain human
-        turn stays at the server's default of 1 and no ordinary post is ever
-        refused by the depth guard. Depth 4 would be refused (server.js:1728 allows
-        3), so the adapter stops at 3 and says so instead of eating a 409.
-        """
-        depth = self._chain_legs.get(str(chat_id), 1)
-        return {"X-Haven-Chain": str(depth)} if depth >= 2 else {}
-
-    async def _request(self, method: str, path: str, body: Optional[dict] = None, *,
-                       tries: int = 1, multipart: Optional[dict] = None,
-                       headers: Optional[dict] = None) -> dict:
-        if self._client is None:
-            raise RuntimeError("Haven HTTP client is not initialised")
-        url = f"{self.base_url}{path}"
-        tried = 0
-        for attempt in range(tries + 1):
-            # 2026-12-19 fix #5: shared webhook-lane rate limiter. Every
-            # webhook-lane request queues behind one shared deadline instead
-            # of scattered fixed sleeps at call sites.
-            if path.startswith("/api/webhooks"):
-                _wait_left = self._next_webhook_at - time.monotonic()
-                if _wait_left > 0:
-                    await asyncio.sleep(_wait_left)
-            kwargs: dict[str, Any] = {}
-            if headers:
-                kwargs["headers"] = headers
-            if multipart is not None:
-                kwargs["files"] = multipart
-            elif body is not None:
-                kwargs["json"] = body
-            try:
-                response = await self._client.request(method, url, **kwargs)
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout,
-                    httpx.WriteTimeout, httpx.PoolTimeout,
-                    httpx.RemoteProtocolError) as e:
-                # 2026-12-19 fix #1: httpx 0.28.1 has no DNSTimeout — the old
-                # entry made the except clause itself raise AttributeError for
-                # any exception past the first three tuple names, so fallback
-                # rotation and the clean RuntimeError contract never ran.
-                # Fix #2 (duplicate prevention): post-send failures mean the
-                # request bytes already left the client and MAY have been
-                # delivered server-side; re-POSTing on a fallback server risks
-                # a twin message. Pre-send failures (Connect*/PoolTimeout)
-                # carried no bytes, so rotation stays safe there; GETs are
-                # side-effect free.
-                if isinstance(e, (httpx.ReadTimeout, httpx.WriteTimeout,
-                                  httpx.RemoteProtocolError)) and method != "GET":
-                    raise RuntimeError(
-                        f"post-send transport failure: {e} "
-                        "(delivery may have landed; not retrying to avoid duplicate)"
-                    ) from e
-                if tried < len(self._servers) - 1 and len(self._servers) > 1:
-                    self._active = (self._active + 1) % len(self._servers)
-                    for _k, _v in zip(("token", "base_url", "callback_secret"),
-                                      self._servers[self._active]):
-                        setattr(self, _k, _v)
-                    url = f"{self.base_url}{path}"
-                    tried += 1
-                    logger.info("Haven: transport failure on %s; retrying on fallback server", url)
-                    continue
-                raise RuntimeError(f"transport failure: {e}") from e
-            # fix #5 bookkeeping: each lane attempt consumes one budget slot.
-            if path.startswith("/api/webhooks"):
-                self._next_webhook_at = max(self._next_webhook_at,
-                                            time.monotonic() + _WEBHOOK_MIN_GAP)
-            if response.status_code == 429:  # Haven: 30 webhook requests per minute
-                if attempt >= tries:
-                    raise RuntimeError("rate limited (30 requests/minute per IP)")
-                retry_after = response.headers.get("Retry-After")
-                try:
-                    wait = float(retry_after) if retry_after else 2.5
-                except (TypeError, ValueError):
-                    wait = 2.5
-                # fix #5: a Retry-After moves the SHARED deadline, so every
-                # lane request (not just this retry) waits for the window.
-                self._next_webhook_at = max(self._next_webhook_at,
-                                            time.monotonic() + wait)
-                await asyncio.sleep(min(max(wait, 2.5) * (attempt + 1), 30.0))
-                continue
-            if response.status_code >= 400:
-                snippet = response.text[:200].replace("\n", " ")
-                raise RuntimeError(f"HTTP {response.status_code}: {snippet}")
-            if not response.content:
-                return {}
-            try:
-                data = json.loads(response.text)
-            except ValueError:
-                return {"_raw": response.text}
-            return data if isinstance(data, dict) else {"_list": data}
-        raise RuntimeError("request exhausted retries")
-
     # ── inbound (Haven → callback listener → adapter) ──────────────────────
-
-    def _verify_signature(self, body: bytes, header: str) -> bool:
-        secrets = [s for s in self.all_callback_secrets if s]
-        if not secrets or not header:
-            return False
-        header = header.strip()
-        for cand in secrets:
-            digest = hmac.new(cand.encode("utf-8"), body, hashlib.sha256).hexdigest()
-            # Haven emits `sha256=<hex>` for message callbacks (src/socketHandlers/index.js
-            # message path) but a bare hex digest for slash-command callbacks, so accept both.
-            if any(hmac.compare_digest(c, header) for c in (f"sha256={digest}", digest)):
-                return True
-        return False
 
     def _schedule(self, payload: dict) -> bool:
         """Hand the event to the gateway loop; the HTTP thread answers Haven 2xx right away."""
@@ -729,96 +601,6 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter):
                 await self._handle_interaction(payload)
         except Exception:
             logger.warning("Haven: inbound event processing failed", exc_info=True)
-
-
-    def _load_persisted_state(self) -> None:
-        """P11-port: seed the deque + peer map from the shared state file (P12 lesson:
-        inbound lookups key on the real channel_code, so store buckets keyed that way)."""
-        try:
-            data = json.loads(self._state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        ids = [str(i) for i in (data.get("sent_ids") or [])]
-        if ids:
-            self._sent_ids = deque(ids, maxlen=500)
-        buckets = data.get("foreign_webhooks") or {}
-        if isinstance(buckets, dict):
-            for key, authors in buckets.items():
-                self._foreign_webhooks.setdefault(str(key), set()).update(
-                    str(a).lower() for a in (authors or []))
-        stored_map = data.get("user_id_map") or {}
-        if isinstance(stored_map, dict):
-            for key, value in stored_map.items():
-                key, value = str(key or ""), str(value or "")
-                if key and value:
-                    self._user_id_map.setdefault(key, value)
-        received = data.get("received") or []
-        if isinstance(received, list) and received:
-            # Saved as list(self._received), i.e. newest first. Slice the newest N BEFORE
-            # constructing: passing a longer iterable to deque(maxlen=N) evicts from the
-            # LEFT, which would drop the newest entries and hand back oldest-first
-            # (measured: saved [14,13,12] reloaded as [12,13,14]).
-            entries = [e for e in received if isinstance(e, dict)]
-            self._received = deque(entries[: self._received_max] if self._received_max else [])
-        cards = data.get("status_cards") or {}
-        if isinstance(cards, dict):
-            for key, value in cards.items():
-                key, value = str(key or ""), str(value or "")
-                if key and value:
-                    self._status_cards.setdefault(key, value)
-
-    def _save_persisted_state(self) -> None:
-        """P11-port: atomic write (tmp + os.replace) so a crash never leaves half a
-        ledger; failures only downgrade us to the pre-P11 in-memory behaviour."""
-        try:
-            data = {
-                "sent_ids": [str(i) for i in self._sent_ids],
-                "foreign_webhooks": {
-                    str(k): sorted(str(a) for a in v)
-                    for k, v in self._foreign_webhooks.items()
-                },
-                "user_id_map": {str(k): str(v) for k, v in self._user_id_map.items()},
-                "status_cards": {str(k): str(v) for k, v in self._status_cards.items()},
-                "received": list(self._received),
-            }
-            self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._state_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, self._state_path)
-        except OSError as exc:
-            logger.warning("Haven: state save failed: %s", exc)
-
-    def _note_received(self, message_id: str, channel_code: str, author: str,
-                       content: str, is_webhook: bool) -> None:
-        """P17: keep the body of every inbound post, not just its log head.
-
-        Called before the chain counter and before every gate, so a post this adapter
-        declines to answer is still readable locally instead of living only in the
-        operator's head-truncated log.
-        """
-        if self._received_max <= 0:
-            return
-        self._received.appendleft({
-            "id": str(message_id),
-            "channel": str(channel_code),
-            "author": str(author),
-            "webhook": bool(is_webhook),
-            "chars": len(str(content or "")),
-            "content": str(content or "")[:4000],
-            "at": int(time.time()),
-            "note": "",
-        })
-        self._save_persisted_state()
-
-    def _annotate_received(self, message_id: str, note: str) -> None:
-        """Record why a captured post was dropped, so the buffer separates an
-        answered message from a gated one (mention gate, sender gate, degenerate
-        turn, command guard)."""
-        for entry in self._received:
-            if entry.get("id") == str(message_id):
-                entry["note"] = note
-                self._save_persisted_state()
-                return
 
 
     async def reauthorize_native_roles(self, source):
@@ -1390,38 +1172,9 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter):
         return message_id
 
     def _split_message(self, content: str, chat_id: str) -> list[str]:
-        limit = min(self.max_message_length, self.max_message_length_for_chat(chat_id))
-        # Unit-aware packing: Haven's webhook route caps 'content' at 4000 UTF-16 code units
-        # (server.js:1754 measures with JS string.length, surrogate pairs = 2). Codepoint
-        # math (len) undercounts astral text (emoji), letting astral-heavy replies build
-        # over-cap chunks the server 400s and the reply then silently drops.
-        # 2026-12-19 fix #6 (low): preserve blank lines. The old comprehension
-        # dropped every empty line and rejoined with "\n", collapsing paragraph
-        # breaks. Pack ALL lines; strip blank runs only at chunk EDGES.
-        paragraphs = content.split("\n")
-        chunks: list[str] = []
-        current = ""
-        for paragraph in paragraphs:
-            if _utf16_len(paragraph) > limit:
-                if current:
-                    chunks.append(current)
-                    current = ""
-                rest = paragraph
-                while rest:
-                    piece, rest = _utf16_take(rest, limit)
-                    chunks.append(piece)
-                continue
-            candidate = f"{current}\n{paragraph}" if current else paragraph
-            if _utf16_len(candidate) > limit:
-                chunks.append(current)
-                current = paragraph
-            else:
-                current = candidate
-        if current:
-            chunks.append(current)
-        chunks = [c.strip("\n") for c in chunks]
-        chunks = [c for c in chunks if c]
-        return chunks or [_utf16_take(content, limit)[0]]
+        """Thin wrapper: per-chat cap, then the pure packer in split.py."""
+        return split_message(content, min(self.max_message_length,
+                                            self.max_message_length_for_chat(chat_id)))
 
 
     async def get_chat_info(self, chat_id: str) -> dict[str, Any]:
