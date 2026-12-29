@@ -292,7 +292,7 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
         self.board_token = (_target_env("HAVEN_BOARD_TOKEN")
                             or str(extra.get("board_token") or "")).strip()
         # Bot-to-bot chain legs per channel. Haven refuses a webhook POST whose
-        # X-Haven-Chain header exceeds depth 3 (server.js:1728), but nothing on the
+        # X-Haven-Chain header exceeds depth 5 (server.js:1728), but nothing on the
         # server side propagates that depth into the callback it fires, so a client
         # that never sends the header is always counted as depth 1. The adapter
         # therefore tracks its own legs: a human-origin turn resets to 1, a webhook
@@ -835,7 +835,7 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
         token = self._token_for(chat_id)
         chain = self._chain_header(chat_id)
         if int(chain.get("X-Haven-Chain") or 1) > 5:
-            # server.js:1728 refuses depth > 3 with retry:false, so asking would
+            # server.js:1728 refuses depth > 5 with retry:false, so asking would
             # only burn a request and hand the channel a silent failure.
             return SendResult(success=False, error="chain depth cap: X-Haven-Chain would be "
                                f"{chain.get('X-Haven-Chain')}; refusing another bot-to-bot leg in {chat_id}")
