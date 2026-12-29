@@ -62,6 +62,25 @@ class HavenCallbackServer:
                         payload["_chain_depth"] = int(_depth)
                     except ValueError:
                         pass
+                # Candidate 3: timestamp + nonce replay protection
+                if isinstance(payload, dict):
+                    import time as _time
+                    from datetime import datetime, timezone
+                    _ts = payload.get("timestamp")
+                    _nonce = payload.get("nonce")
+                    if _ts:
+                        try:
+                            _dt = datetime.fromisoformat(_ts.replace("Z", "+00:00"))
+                            _age = _time.time() - _dt.timestamp()
+                            if _age > 300:
+                                logger.warning("Haven: rejected callback with a stale timestamp")
+                                return self._reply(401, {"error": "stale timestamp"})
+                        except Exception:
+                            pass
+                    if _nonce:
+                        if not adapter._check_nonce(_nonce):
+                            logger.warning("Haven: rejected callback with a replayed nonce")
+                            return self._reply(401, {"error": "replayed nonce"})
                 if not adapter._schedule(payload):
                     return self._reply(503, {"error": "adapter not running"})
                 return self._reply(200, {"success": True})

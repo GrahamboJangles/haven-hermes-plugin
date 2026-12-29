@@ -153,3 +153,14 @@ class WebhookHttpMixin:
             if any(hmac.compare_digest(c, header) for c in (f"sha256={digest}", digest)):
                 return True
         return False
+
+    def _check_nonce(self, nonce: str) -> bool:
+        """Candidate 3: bounded nonce dedup. Returns True if the nonce has NOT been seen."""
+        if not hasattr(self, "_seen_nonces"):
+            self._seen_nonces = set()
+        if nonce in self._seen_nonces:
+            return False
+        self._seen_nonces.add(nonce)
+        if len(self._seen_nonces) > 10000:
+            self._seen_nonces = {nonce}
+        return True
