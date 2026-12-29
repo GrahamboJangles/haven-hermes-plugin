@@ -96,13 +96,27 @@ _ENV_SPEC = (
     ("HAVEN_CALLBACK_PATH", "callback_path", None),
     ("HAVEN_BOT_NAME", "bot_name", None),
     ("HAVEN_REGISTER_COMMAND", "register_command", None),
-    ("HAVEN_BOARD_CHANNEL", "board_channel", None),
-    ("HAVEN_BOARD_TOKEN", "board_token", None),
-    ("HAVEN_BOARD_CHANNEL_NAME", "board_channel_name", None),
-    ("HAVEN_RESEARCH_CHANNEL", "research_channel", None),
-    ("HAVEN_RESEARCH_TOKEN", "research_token", None),
-    ("HAVEN_RESEARCH_CHANNEL_NAME", "research_channel_name", None),
+    ("HAVEN_EXTRA_CHANNELS", "extra_channels", None),
 )
+
+
+def _parse_extra_channels(extra: dict) -> list[dict]:
+    """Parse HAVEN_EXTRA_CHANNELS from env or extra dict into a list of {code, token}."""
+    import json as _json
+    raw = _target_env("HAVEN_EXTRA_CHANNELS") or str(extra.get("extra_channels") or "")
+    if not raw.strip():
+        return []
+    try:
+        items = _json.loads(raw)
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(items, list):
+        return []
+    out = []
+    for it in items:
+        if isinstance(it, dict) and it.get("code") and it.get("token"):
+            out.append({"code": str(it["code"]).strip(), "token": str(it["token"]).strip()})
+    return out
 
 
 def _env_or_extra(extra: dict, env: str, key: str, default: Any = "") -> Any:
@@ -283,24 +297,12 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
         # stopped by the chain cap). Bots must name me; humans may keep relying on
         # thread/reply lineage. HAVEN_BOT_NAMED_MENTION=false restores the old rule.
         self.bot_named_mention = _truthy_extra(extra, "HAVEN_BOT_NAMED_MENTION", "bot_named_mention", True)
-        # Task-board lane. A Haven webhook bot is bound to ONE channel per token:
-        # POST /api/webhooks/:token takes no channel override (only username, avatar_url,
-        # reply_to, thread_id, ephemeral+recipient_id), so posting into a second channel
-        # requires a second webhook row and its own token. HAVEN_BOARD_CHANNEL is that
-        # channel's code, HAVEN_BOARD_TOKEN the row's token; where both are set, sends,
-        # reactions and handoff seeds aimed at that channel use the board token, and
-        # every other channel behaves exactly as before.
-        self.board_channel = (_target_env("HAVEN_BOARD_CHANNEL")
-                              or str(extra.get("board_channel") or "")).strip()
-        self.board_token = (_target_env("HAVEN_BOARD_TOKEN")
-                            or str(extra.get("board_token") or "")).strip()
-        # Research lane. Same one-channel-per-token constraint as the board: a third
-        # channel needs a third webhook row and its own token. HAVEN_RESEARCH_CHANNEL
-        # is that channel's code, HAVEN_RESEARCH_TOKEN the row's token.
-        self.research_channel = (_target_env("HAVEN_RESEARCH_CHANNEL")
-                                 or str(extra.get("research_channel") or "")).strip()
-        self.research_token = (_target_env("HAVEN_RESEARCH_TOKEN")
-                               or str(extra.get("research_token") or "")).strip()
+        # Extra channels. A Haven webhook bot is bound to ONE channel per token, so
+        # each additional lane needs its own webhook row. HAVEN_EXTRA_CHANNELS is a
+        # JSON list of {"code": <channel_code>, "token": <webhook_token>} objects;
+        # _token_for iterates this list instead of checking hardcoded pairs. A fourth
+        # channel is a config change, not a code patch.
+        self.extra_channels = _parse_extra_channels(extra)
         # Bot-to-bot chain legs per channel. Haven refuses a webhook POST whose
         # X-Haven-Chain header exceeds depth 5 (server.js:1728), but nothing on the
         # server side propagates that depth into the callback it fires, so a client
@@ -864,7 +866,7 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
                                f"{chain.get('X-Haven-Chain')}; refusing another bot-to-bot leg in {chat_id}")
         thread_id = str((metadata or {}).get("thread_id") or "") or None
         chunks = self._split_message(content, chat_id)
-        is_board = str(chat_id) == self.board_channel
+        is_board = any(ch["code"] == str(chat_id) for ch in getattr(self, "extra_channels", []))
         card_id = str(self._status_cards.get(str(chat_id)) or "") if is_board else ""
         if card_id and len(chunks) > 1:
             # A status card holds one message (PATCH has the same 4000-char cap as a
@@ -982,9 +984,9 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
             payload["content"] = caption
         if reply_to:
             payload["reply_to"] = str(reply_to)
-        if str(chat_id) == self.board_channel and self.status_silent:
+        if any(ch["code"] == str(chat_id) for ch in getattr(self, "extra_channels", [])) and self.status_silent:
             payload["silent"] = True  # server.js:1734 takeSilent
-        if str(chat_id) == self.board_channel and self.status_label:
+        if any(ch["code"] == str(chat_id) for ch in getattr(self, "extra_channels", [])) and self.status_label:
             payload["username"] = self.status_label  # server.js:1747 per-message name
         multipart = {
             "payload_json": (None, json.dumps(payload), "application/json"),
@@ -1171,12 +1173,11 @@ async def _standalone_send(pconfig, chat_id: str, message: str, *, thread_id: Op
         return send_error("HAVEN_TOKEN and HAVEN_BASE_URL must be configured")
     # Same one-channel-per-token rule as the live adapter: a post aimed at the
     # board channel goes out on the board row's token.
-    _board_channel = (_target_env("HAVEN_BOARD_CHANNEL")
-                      or str(extra.get("board_channel") or "")).strip()
-    _board_token = (_target_env("HAVEN_BOARD_TOKEN")
-                    or str(extra.get("board_token") or "")).strip()
-    if _board_channel and _board_token and str(chat_id) == _board_channel:
-        token = _board_token
+    _extra = _parse_extra_channels(extra)
+    for _ch in _extra:
+        if _ch["code"] and str(chat_id) == _ch["code"]:
+            token = _ch["token"]
+            break
     media: list[str] = []
     for entry in media_files or []:
         if isinstance(entry, (tuple, list)):

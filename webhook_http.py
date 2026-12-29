@@ -42,10 +42,9 @@ class WebhookHttpMixin:
         A webhook bot is bound to one channel per token, so a configured board
         channel uses its own row and token; every other channel uses the normal one.
         """
-        if self.board_token and self.board_channel and str(chat_id) == self.board_channel:
-            return self.board_token
-        if self.research_token and self.research_channel and str(chat_id) == self.research_channel:
-            return self.research_token
+        for ch in getattr(self, "extra_channels", []):
+            if ch["code"] and str(chat_id) == ch["code"]:
+                return ch["token"]
         return self.token
 
     def _chain_header(self, chat_id: str) -> dict[str, str]:
