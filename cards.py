@@ -561,34 +561,54 @@ class CardsMixin:
     async def _resolve_choice_pick(self, interaction: dict) -> None:
         """A tap on the choice-picker dropdown (``ch:<picker_id>``): option values are
         option indexes; the pop is the single-use guard (second tap = stale path)."""
+        await self._resolve_dropdown_pick(
+            interaction,
+            state=self._choice_state,
+            options=lambda entry: entry["choices"],
+            apply=lambda entry, index: entry["callback"](
+                str(entry["chat_id"]), str(entry["choices"][index].get("value"))),
+            expired="That choice picker has expired.",
+            one="Please pick exactly one option — nothing was changed. "
+                "Ask for it in plain words if the picker misbehaved.",
+            error="That choice hit an error — ask for it in plain words.",
+            log_label="Haven: choice-pick resolution failed",
+        )
+
+    async def _resolve_dropdown_pick(self, interaction: dict, *, state: dict, options,
+                                     apply, expired: str, one: str, error: str,
+                                     log_label: str) -> None:
+        """Shared choreography for the ch: and mp: dropdown pickers.
+
+        Parse the ``kind:<picker_id>`` custom id, pop the entry once (the pop IS
+        the single-use guard, so a second tap takes the expired path), require
+        exactly one in-range digit pick, run that kind's callback, grey the
+        control out, then surface one result notice.
+        """
         parts = str(interaction.get("custom_id") or "").split(":")
         if len(parts) != 2:
             return
         picker_id = parts[1]
         message_id = str(interaction.get("message_id") or "") or None
-        entry = self._choice_state.pop(picker_id, None)
+        entry = state.pop(picker_id, None)
         if not entry:
             await self._disable_card_buttons(message_id, None)
-            await self._reply_notice(message_id, "That choice picker has expired.")
+            await self._reply_notice(message_id, expired)
             return
-        values = interaction.get("values") or []
         result_text = ""
         try:
+            values = interaction.get("values") or []
             picks = [str(v) for v in values if str(v).isdigit()
-                     and 0 <= int(v) < len(entry["choices"])]
+                     and 0 <= int(v) < len(options(entry))]
             if len(picks) != 1:
-                result_text = ("Please pick exactly one option — nothing was changed. "
-                               "Ask for it in plain words if the picker misbehaved.")
+                result_text = one
             else:
-                value = str(entry["choices"][int(picks[0])].get("value"))
-                callback = entry["callback"]
-                out = callback(str(entry["chat_id"]), value)
+                out = apply(entry, int(picks[0]))
                 if asyncio.iscoroutine(out):
                     out = await out
                 result_text = str(out or "")
         except Exception:
-            logger.warning("Haven: choice-pick resolution failed", exc_info=True)
-            result_text = "That choice hit an error — ask for it in plain words."
+            logger.warning(log_label, exc_info=True)
+            result_text = error
         await self._disable_card_buttons(message_id or (entry["card"][0]), None)
         if result_text:
             await self._reply_notice(message_id, result_text)
@@ -676,38 +696,18 @@ class CardsMixin:
         """A tap on the model-picker dropdown (``mp:<picker_id>``): option values are
         indexes into the flattened (provider, model) pairs; the pop is the single-use
         guard, second tap takes the expired path (same choreography as ch:)."""
-        parts = str(interaction.get("custom_id") or "").split(":")
-        if len(parts) != 2:
-            return
-        picker_id = parts[1]
-        message_id = str(interaction.get("message_id") or "") or None
-        entry = self._model_picker_state.pop(picker_id, None)
-        if not entry:
-            await self._disable_card_buttons(message_id, None)
-            await self._reply_notice(message_id, "That model picker has expired.")
-            return
-        pairs = entry["pairs"]
-        values = interaction.get("values") or []
-        result_text = ""
-        try:
-            picks = [str(v) for v in values if str(v).isdigit()
-                     and 0 <= int(v) < len(pairs)]
-            if len(picks) != 1:
-                result_text = ("Please pick exactly one model — nothing was changed. "
-                               "Ask for the switch in plain words if the picker misbehaved.")
-            else:
-                slug, model, _display, _chip = pairs[int(picks[0])]
-                callback = entry["callback"]
-                out = callback(str(entry["chat_id"]), model, slug)
-                if asyncio.iscoroutine(out):
-                    out = await out
-                result_text = str(out or "")
-        except Exception:
-            logger.warning("Haven: model-pick resolution failed", exc_info=True)
-            result_text = "That model pick hit an error — ask for the switch in plain words."
-        await self._disable_card_buttons(message_id or (entry["card"][0]), None)
-        if result_text:
-            await self._reply_notice(message_id, result_text)
+        await self._resolve_dropdown_pick(
+            interaction,
+            state=self._model_picker_state,
+            options=lambda entry: entry["pairs"],
+            apply=lambda entry, index: entry["callback"](
+                str(entry["chat_id"]), entry["pairs"][index][1], entry["pairs"][index][0]),
+            expired="That model picker has expired.",
+            one="Please pick exactly one model — nothing was changed. "
+                "Ask for the switch in plain words if the picker misbehaved.",
+            error="That model pick hit an error — ask for the switch in plain words.",
+            log_label="Haven: model-pick resolution failed",
+        )
 
     async def send_vault_code_prompt(self, chat_id: str, site: str, hint: str,
                                      *, user_id: str, submit, timeout_s: float,
