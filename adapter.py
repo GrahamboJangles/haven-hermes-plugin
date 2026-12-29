@@ -99,6 +99,9 @@ _ENV_SPEC = (
     ("HAVEN_BOARD_CHANNEL", "board_channel", None),
     ("HAVEN_BOARD_TOKEN", "board_token", None),
     ("HAVEN_BOARD_CHANNEL_NAME", "board_channel_name", None),
+    ("HAVEN_RESEARCH_CHANNEL", "research_channel", None),
+    ("HAVEN_RESEARCH_TOKEN", "research_token", None),
+    ("HAVEN_RESEARCH_CHANNEL_NAME", "research_channel_name", None),
 )
 
 
@@ -291,6 +294,13 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
                               or str(extra.get("board_channel") or "")).strip()
         self.board_token = (_target_env("HAVEN_BOARD_TOKEN")
                             or str(extra.get("board_token") or "")).strip()
+        # Research lane. Same one-channel-per-token constraint as the board: a third
+        # channel needs a third webhook row and its own token. HAVEN_RESEARCH_CHANNEL
+        # is that channel's code, HAVEN_RESEARCH_TOKEN the row's token.
+        self.research_channel = (_target_env("HAVEN_RESEARCH_CHANNEL")
+                                 or str(extra.get("research_channel") or "")).strip()
+        self.research_token = (_target_env("HAVEN_RESEARCH_TOKEN")
+                               or str(extra.get("research_token") or "")).strip()
         # Bot-to-bot chain legs per channel. Haven refuses a webhook POST whose
         # X-Haven-Chain header exceeds depth 5 (server.js:1728), but nothing on the
         # server side propagates that depth into the callback it fires, so a client

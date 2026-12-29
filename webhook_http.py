@@ -44,6 +44,8 @@ class WebhookHttpMixin:
         """
         if self.board_token and self.board_channel and str(chat_id) == self.board_channel:
             return self.board_token
+        if self.research_token and self.research_channel and str(chat_id) == self.research_channel:
+            return self.research_token
         return self.token
 
     def _chain_header(self, chat_id: str) -> dict[str, str]:
