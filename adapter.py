@@ -626,7 +626,7 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
                 # is still in the exchange - rather than at 1.
                 self._chain_legs[channel_code] = 2
             else:
-                self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 4)
+                self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 6)
         else:
             self._chain_legs[channel_code] = 1
         if is_bot_post:
@@ -834,7 +834,7 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
         last_id = None
         token = self._token_for(chat_id)
         chain = self._chain_header(chat_id)
-        if int(chain.get("X-Haven-Chain") or 1) > 3:
+        if int(chain.get("X-Haven-Chain") or 1) > 5:
             # server.js:1728 refuses depth > 3 with retry:false, so asking would
             # only burn a request and hand the channel a silent failure.
             return SendResult(success=False, error="chain depth cap: X-Haven-Chain would be "
