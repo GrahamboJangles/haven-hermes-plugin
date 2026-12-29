@@ -54,6 +54,14 @@ class HavenCallbackServer:
                     payload = json.loads(body.decode("utf-8"))
                 except (ValueError, UnicodeDecodeError):
                     return self._reply(400, {"error": "bad JSON"})
+                # Candidate #3: the server echoes the originating chain depth so the
+                # adapter reads the true depth instead of counting legs in memory.
+                _depth = self.headers.get("X-Haven-Chain")
+                if _depth and isinstance(payload, dict):
+                    try:
+                        payload["_chain_depth"] = int(_depth)
+                    except ValueError:
+                        pass
                 if not adapter._schedule(payload):
                     return self._reply(503, {"error": "adapter not running"})
                 return self._reply(200, {"success": True})

@@ -126,3 +126,23 @@ class StateMixin:
                 entry["note"] = note
                 self._save_persisted_state()
                 return
+
+    def _gate_audit(self, message_id: str, decision: str, reason: str, sender: str = "", channel: str = "") -> None:
+        """Append a durable line to the gate audit log. One JSON object per line,
+        never truncated, never rotated. The buffer note is transient; this is not."""
+        import json as _json
+        from datetime import datetime, timezone
+        entry = {
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "message_id": str(message_id),
+            "decision": decision,
+            "reason": reason,
+            "sender": sender,
+            "channel": channel,
+        }
+        path = self._state_path.parent / "gate_audit.log"
+        try:
+            with open(path, "a") as f:
+                f.write(_json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass

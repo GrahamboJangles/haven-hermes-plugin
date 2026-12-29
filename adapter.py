@@ -637,6 +637,13 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
                 self._chain_legs[channel_code] = 2
             else:
                 self._chain_legs[channel_code] = min(int(self._chain_legs.get(channel_code, 1)) + 1, 6)
+            # Candidate #3: prefer the depth the server echoed over our own count.
+            # The in-memory counter is a local guess; the header is the server's
+            # authoritative view of the same exchange, and the two diverged often
+            # enough to produce false refusals (four lost replies at 20:21-20:50).
+            _echo = message.get("_chain_depth")
+            if isinstance(_echo, int) and _echo > 0:
+                self._chain_legs[channel_code] = min(_echo, 6)
         else:
             self._chain_legs[channel_code] = 1
         if is_bot_post:
@@ -651,14 +658,17 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
                 logger.info("Haven: dropping degenerate bot turn (%d chars, no actionable text after tag strip) from %s in %s",
                             len(content), hash_for_log(bot_author), hash_for_log(channel_code))
                 self._annotate_received(message_id, "dropped: degenerate turn")
+                self._gate_audit(message_id, "reject", "degenerate_turn", sender=str(bot_author), channel=channel_code)
                 return
             if self.bot_named_mention and not self._names_bot(content):
                 self._annotate_received(message_id, "dropped: bot post without a named @mention")
+                self._gate_audit(message_id, "reject", "no_named_mention", sender=str(bot_author), channel=channel_code)
                 return  # a relay inside my thread is not a request to me
             if not self._mentions_or_replies_to_bot(content, reply_to_val, thread_val):
                 # Silent by design (no log line): the only trace that a bot post was
                 # seen and declined is this annotation in the received buffer.
                 self._annotate_received(message_id, "dropped: bot chatter, does not engage this bot")
+                self._gate_audit(message_id, "reject", "bot_chatter_not_engaged", sender=str(bot_author), channel=channel_code)
                 return  # foreign bot chatter that does not engage us
         if is_bot_post and not user_id:
             # Haven fires callbacks with author.id/username null for bot-authored
@@ -687,17 +697,20 @@ class HavenAdapter(CardsMixin, GatesMixin, BasePlatformAdapter, StateMixin, Webh
             logger.warning("Haven: dropping message from unauthorized sender user=%s username=%s (add to HAVEN_ALLOWED_USERS)",
                            hash_for_log(user_id), username)
             self._annotate_received(message_id, "dropped: sender not in allow-list")
+            self._gate_audit(message_id, "reject", "sender_not_allowed", sender=username, channel=channel_code)
             return
         if self._command_hijack_guard(content, is_bot_post, channel_code, reply_to_val, thread_val):
             logger.info("Haven: shared-channel guard dropped command turn '%s' from %s in %s "
                         "(sender did not address this bot)", self._command_head(content),
                         hash_for_log(user_id), hash_for_log(channel_code))
             self._annotate_received(message_id, "dropped: command guard, not addressed to this bot")
+            self._gate_audit(message_id, "reject", "command_guard", sender=username, channel=channel_code)
             return
         if self.require_mention and not self._mentions_or_replies_to_bot(content, reply_to_val, thread_val):
             logger.info("Haven: mention gate dropped '%s' from %s in %s (no @%s/reply-to-us)",
                         content[:80], hash_for_log(user_id), hash_for_log(channel_code), self.bot_name)
             self._annotate_received(message_id, "dropped: mention gate")
+            self._gate_audit(message_id, "reject", "mention_gate", sender=username, channel=channel_code)
             return
 
         source = self.build_source(
